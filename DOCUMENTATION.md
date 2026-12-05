@@ -7,8 +7,9 @@ Workload identity verification at the gateway — authenticates the caller's SPI
 ## Table of contents
 
 1. [Overview](#overview)
-2. [How it works](#how-it-works)
-3. [Prerequisites](#prerequisites)
+2. [Protocol and version compatibility](#protocol-and-version-compatibility)
+3. [How it works](#how-it-works)
+4. [Prerequisites](#prerequisites)
 4. [Configuration reference](#configuration-reference)
    - [SVID type and token source](#svid-type-and-token-source)
    - [JWT-SVID trust bundle](#jwt-svid-trust-bundle)
@@ -27,6 +28,8 @@ Workload identity verification at the gateway — authenticates the caller's SPI
    - [Trust domain allowlist](#trust-domain-allowlist-example)
    - [Propagate as header for upstream logging](#propagate-as-header-for-upstream-logging)
    - [With MCP ABAC — per-workload tool access](#with-mcp-abac--per-workload-tool-access)
+   - [A2A — X.509-SVID (recommended for agent workloads)](#a2a--x509-svid-recommended-for-agent-workloads)
+   - [A2A — JWT-SVID with a custom header](#a2a--jwt-svid-with-a-custom-header)
    - [Safe rollout with observe mode](#safe-rollout-with-observe-mode)
 8. [Build and publish](#build-and-publish)
 9. [Troubleshooting](#troubleshooting)
@@ -73,6 +76,29 @@ Calling workload (holds a SPIFFE SVID)
         ▼
   Next policy (e.g. MCP Simplified ABAC)
 ```
+
+---
+
+## Protocol and version compatibility
+
+The policy operates entirely at the HTTP transport layer and does not inspect the request body. It is compatible with any HTTP-based proxy type and any protocol version:
+
+| Proxy type | Compatible | Notes |
+|---|---|---|
+| MCP (all versions) | ✅ | Full support |
+| REST API | ✅ | Full support |
+| LLM proxy | ✅ | Full support |
+| A2A v0.3 | ✅ | Full support — see [A2A note](#a2a-note) |
+| A2A v1 | ✅ | Full support — see [A2A note](#a2a-note) |
+| Any HTTP proxy | ✅ | Full support |
+
+### A2A note
+
+A2A (Agent-to-Agent) traffic is standard HTTP regardless of spec version (v0.3 or v1). The SPIFFE/SVID policy is fully compatible with both. One practical consideration:
+
+**JWT-SVID + A2A OAuth:** A2A typically uses `Authorization: Bearer <oauth-token>` for agent authentication. The JWT-SVID default (`tokenSource: bearer`) also reads from `Authorization`. To avoid the conflict, set `tokenSource: customHeader` and choose a distinct header name (e.g. `x-spiffe-token`) for the JWT-SVID. The A2A client must then present the SVID in that header.
+
+**X.509-SVID + A2A:** No conflict. The SPIFFE identity comes from the mTLS certificate (a separate TLS layer concern), and the A2A `Authorization` header carries the OAuth token as usual. This is the recommended approach for A2A workloads in environments with a SPIFFE runtime.
 
 ---
 
@@ -329,6 +355,41 @@ Combine SPIFFE/SVID Verification with MCP Simplified ABAC to grant each workload
   ]
 }
 ```
+
+### A2A — X.509-SVID (recommended for agent workloads)
+
+For A2A proxies where agents run with a SPIFFE runtime, X.509-SVID is the cleanest option — no header conflict with the A2A OAuth `Authorization` header:
+
+```json
+{
+  "svidType": "x509",
+  "trustDomainAllowlist": ["agents.example.com"],
+  "propagateAsClaim": true,
+  "claimName": "spiffe_id",
+  "enforcement": "enforce",
+  "rejectStatusCode": 401
+}
+```
+
+### A2A — JWT-SVID with a custom header
+
+When using JWT-SVID alongside A2A OAuth, use a separate header to avoid the `Authorization` conflict:
+
+```json
+{
+  "svidType": "jwt",
+  "tokenSource": "customHeader",
+  "tokenHeaderName": "x-spiffe-token",
+  "bundleJwksUrl": "https://spire.example.com/bundle/jwt",
+  "audience": "https://a2a-proxy.example.com",
+  "trustDomainAllowlist": ["agents.example.com"],
+  "propagateAsClaim": true,
+  "claimName": "spiffe_id",
+  "enforcement": "enforce"
+}
+```
+
+The calling agent presents its JWT-SVID in `x-spiffe-token` and its A2A OAuth token in `Authorization: Bearer` as usual.
 
 ### Safe rollout with observe mode
 

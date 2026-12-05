@@ -21,6 +21,18 @@ The policy supports two SVID types, both converging on a verified `spiffe://` ID
 - **Fail-closed** — absent, invalid, expired, or untrusted SVIDs are rejected; the policy never fails open
 - **Safe rollout** — `observe` mode logs violations without blocking, for soak testing before enforcement
 
+## Compatibility
+
+| Proxy type | Compatible | Notes |
+|---|---|---|
+| MCP | ✅ | Full support |
+| REST API | ✅ | Full support |
+| LLM proxy | ✅ | Full support |
+| A2A (v0.3 and v1) | ✅ | Full support — see note below |
+| Any HTTP proxy | ✅ | Full support |
+
+**A2A compatibility note:** The policy is compatible with both A2A v0.3 and v1 because it operates at the HTTP transport layer and does not inspect the A2A message body or agent card format. However, A2A commonly uses the `Authorization` header for OAuth bearer tokens. If the calling agent presents both an A2A OAuth token and a JWT-SVID in the same header, set `tokenSource: customHeader` and choose a distinct header name for the SVID (e.g. `x-spiffe-token`). X.509-SVID (mTLS) has no such conflict and is the recommended approach for A2A workloads in environments with a SPIFFE runtime.
+
 ## Scope and prerequisites
 
 > **Scope:** Inbound, request phase. Protocol-agnostic — works on any proxy type (MCP, REST, LLM, HTTP). Authenticates the **caller's** workload identity only; does not gate resource-level or tool-level access (combine with an access control policy for that). Does not issue SVIDs — the calling workload must already hold a valid SVID from a SPIFFE-compliant runtime (e.g. SPIRE).
