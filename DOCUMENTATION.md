@@ -35,7 +35,7 @@ Workload identity verification at the gateway — authenticates the caller's SPI
 
 ## Overview
 
-**SPIFFE/SVID Verification** implements the workload identity layer for MCP and API proxies. It verifies that the calling workload holds a valid [SPIFFE](https://spiffe.io) (Secure Production Identity Framework for Everyone) identity issued by a trusted authority, then propagates the verified `spiffe://` ID downstream so other policies — such as MCP ABAC — can make authorization decisions keyed on workload identity.
+**SPIFFE/SVID Verification** implements the workload identity layer for any proxy on the Omni Gateway — MCP, REST API, LLM, or HTTP. The policy is protocol-agnostic: it operates entirely at the HTTP layer, reads from headers or the mTLS certificate, and has no dependency on the request body format. It verifies that the calling workload holds a valid [SPIFFE](https://spiffe.io) (Secure Production Identity Framework for Everyone) identity issued by a trusted authority, then propagates the verified `spiffe://` ID as a claim so downstream policies — such as MCP Simplified ABAC or Cedar-based access control — can make authorization decisions keyed on workload identity.
 
 SPIFFE is an open standard for workload identity in distributed systems. A SPIFFE Verifiable Identity Document (SVID) is the cryptographic proof of that identity, issued by a SPIFFE-compliant runtime such as [SPIRE](https://spiffe.io/docs/latest/spire-about/).
 

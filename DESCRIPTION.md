@@ -4,7 +4,7 @@ Workload identity verification at the gateway — authenticates the caller's SPI
 
 ## Overview
 
-**SPIFFE/SVID Verification** implements the inbound workload identity layer for MCP and API proxies. It verifies that the calling workload holds a valid [SPIFFE](https://spiffe.io) identity issued by a trusted authority, then propagates the verified `spiffe://` ID to the downstream authorization layer (e.g. MCP ABAC / Cedar) as a claim.
+**SPIFFE/SVID Verification** implements the inbound workload identity layer for any proxy on the Omni Gateway — MCP, REST API, LLM, or HTTP. It operates at the HTTP layer and is protocol-agnostic: it does not inspect the request body or look for MCP-specific constructs. It verifies that the calling workload holds a valid [SPIFFE](https://spiffe.io) identity issued by a trusted authority, then propagates the verified `spiffe://` ID as a claim for the downstream authorization layer (e.g. MCP ABAC / Cedar).
 
 The policy supports two SVID types, both converging on a verified `spiffe://` ID:
 
@@ -23,7 +23,7 @@ The policy supports two SVID types, both converging on a verified `spiffe://` ID
 
 ## Scope and prerequisites
 
-> **Scope:** Inbound, request phase. Authenticates the **caller's** workload identity. Does not gate tool-level access (use MCP Simplified ABAC or the native MCP Access Control for that). Does not issue SVIDs — the calling workload must already hold a valid SVID from a SPIFFE-compliant runtime (e.g. SPIRE).
+> **Scope:** Inbound, request phase. Protocol-agnostic — works on any proxy type (MCP, REST, LLM, HTTP). Authenticates the **caller's** workload identity only; does not gate resource-level or tool-level access (combine with an access control policy for that). Does not issue SVIDs — the calling workload must already hold a valid SVID from a SPIFFE-compliant runtime (e.g. SPIRE).
 
 > **Prerequisites for JWT-SVID:** A reachable SPIFFE trust bundle endpoint (`bundleJwksUrl`). The calling workload must present a valid JWT-SVID in the configured header.
 
