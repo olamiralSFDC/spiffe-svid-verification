@@ -1,0 +1,45 @@
+# Copyright 2026 Salesforce, Inc. All rights reserved.
+[package]
+name = "spiffe_svid_verification"
+version = "1.0.0"
+rust-version = "1.88.0"
+edition = "2021"
+resolver = "2"
+
+[package.metadata.anypoint]
+group_id = "<YOUR_ANYPOINT_ORG_ID>"
+definition_asset_id = "spiffe-svid-verification"
+implementation_asset_id = "spiffe-svid-verification-flex"
+
+[dependencies]
+pdk = { version = "1.11.0" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+anyhow = "1.0"
+pdk-jwt-lib = { version = "1.11.0" }
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+# Crypto for JWK->PEM + JWS verification (JWT-SVID path). Pinned to the SAME versions
+# pdk-jwt-lib resolves so they dedupe into one crypto stack in the WASM.
+rsa = { version = "0.9.10", features = ["pem", "sha2"] }
+p256 = { version = "0.14.0", features = ["pem", "pkcs8", "ecdsa"] }
+p384 = { version = "0.14.0", features = ["pem", "pkcs8", "ecdsa"] }
+sha2 = { version = "0.10", default-features = false }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+# X.509-SVID path: parse the forwarded client certificate + read the URI SAN (spiffe://).
+# no_std/alloc-friendly, WASM-compatible X.509 parser.
+x509-parser = { version = "0.16", default-features = false }
+
+[dev-dependencies]
+pdk-test = { version = "1.11.0" }
+pdk-unit = { version = "1.11.0" }
+httpmock = "0.6"
+reqwest = "0.11"
+
+[lib]
+# cdylib for the WASM build; rlib so pdk-unit integration tests can link the crate.
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+lto = true
+opt-level = 'z'
+strip = "debuginfo"

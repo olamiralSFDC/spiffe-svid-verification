@@ -1,0 +1,137 @@
+---
+apiVersion: gateway.mulesoft.com/v1alpha1
+kind: Extension
+metadata:
+  labels:
+    title: SPIFFE/SVID Verification
+    category: Custom
+    description: >-
+      Authenticates the CALLER's workload identity at the gateway by verifying a SPIFFE SVID, then
+      exposes the verified spiffe:// ID to the authorization layer (MCP ABAC / Cedar). Inbound,
+      request-phase. Two SVID types: JWT-SVID (a JWS validated against the SPIFFE trust bundle /
+      JWKS — reuses the proven JWKS fetch+cache+rotation path) and X.509-SVID (mTLS client cert; the
+      spiffe:// ID is the single URI SAN, read from the gateway's forwarded client-cert header).
+      Fails closed (enforce) or logs only (observe). The verified ID is propagated as a claim
+      (default, internal auth context) and/or an opt-in header. Optional audit response hook.
+    metadata/interfaceScope: api,resource
+spec:
+  extends:
+    - name: extension-definition
+      namespace: default
+  properties:
+    # --- WHICH SVID type(s) to accept ---
+    svidType:
+      type: string
+      enum:
+        - jwt
+        - x509
+        - both
+      default: jwt
+      description: >-
+        Which SVID type(s) to verify. "jwt" = JWT-SVID (a JWS in a header; validated against the
+        SPIFFE trust bundle). "x509" = X.509-SVID (mTLS client cert; spiffe:// ID in the URI SAN).
+        "both" = accept either (JWT checked first, then X.509).
+    # --- JWT-SVID: token location + accepted algorithms ---
+    tokenSource:
+      type: string
+      enum:
+        - bearer
+        - customHeader
+      default: bearer
+      description: >-
+        Where the JWT-SVID is read from. "bearer" = the Authorization header (Bearer <jwt-svid>).
+        "customHeader" = the header named in tokenHeaderName.
+    tokenHeaderName:
+      type: string
+      default: Authorization
+      description: Header carrying the JWT-SVID when tokenSource = customHeader.
+    allowedAlgorithms:
+      type: array
+      items:
+        type: string
+      default: ["ES256", "ES384", "RS256", "RS384", "RS512"]
+      description: >-
+        Accepted JWS "alg" values for JWT-SVID (anti-downgrade). "none" is never accepted. Per the
+        SPIFFE JWT-SVID spec the alg must be an asymmetric signature algorithm.
+    # --- JWT-SVID: trust bundle (JWKS) ---
+    bundleJwksUrl:
+      type: string
+      format: service
+      description: >-
+        SPIFFE trust bundle endpoint, as a JWKS. Keys with "use": "jwt-svid" are used to verify the
+        JWT-SVID signature (other uses are ignored per spec). Fetched over HTTP, cached, refreshed.
+        Required when svidType includes jwt.
+    jwksCacheTtlSeconds:
+      type: integer
+      default: 300
+      description: >-
+        Time-to-live (seconds) for the cached trust bundle. On expiry the next verification
+        refetches it. The SPIFFE default refresh hint is ~5 minutes (300s).
+    jwksServeStaleOnError:
+      type: boolean
+      default: true
+      description: >-
+        If a bundle refetch fails but an expired copy is cached, use the stale keys instead of
+        failing (availability over strict freshness). Logged as a warning. Default true.
+    audience:
+      type: string
+      description: >-
+        Required "aud" value for the JWT-SVID. Per spec the aud claim is mandatory and the validator
+        must reject a token whose aud does not include this value. Required when svidType includes jwt.
+    # --- Trust-domain allowlist (both SVID types) ---
+    trustDomainAllowlist:
+      type: array
+      items:
+        type: string
+      default: []
+      description: >-
+        Allowed SPIFFE trust domains (the host part of the spiffe:// ID, e.g. "bv.com.br"). Empty =
+        accept any trust domain that otherwise verifies. Use to restrict to known trust domains.
+    # --- Failure behaviour ---
+    enforcement:
+      type: string
+      enum:
+        - enforce
+        - observe
+      default: enforce
+      description: >-
+        enforce = reject requests with absent/invalid/untrusted SVIDs (fail closed). observe = log
+        the violation but allow (rollout/soak before enforcing).
+    rejectStatusCode:
+      type: integer
+      default: 401
+      description: HTTP status returned on a rejected (enforced) verification.
+    # --- Output: how the verified spiffe:// ID reaches the authorization layer ---
+    # No RFC defines this propagation; it is configurable. At least one must be enabled.
+    propagateAsClaim:
+      type: boolean
+      default: true
+      description: >-
+        Expose the verified spiffe:// ID as principal.properties.claims.<claimName> for MCP ABAC /
+        Cedar (the gateway's internal auth context — not an outbound HTTP header). Safer default.
+    claimName:
+      type: string
+      default: spiffe_id
+      description: Claim name under which the spiffe:// ID is exposed when propagateAsClaim = true.
+    propagateAsHeader:
+      type: boolean
+      default: false
+      description: >-
+        Also inject the verified spiffe:// ID as an HTTP header toward the upstream (opt-in; this
+        puts the ID on the wire). For non-Cedar consumers / logging.
+    headerName:
+      type: string
+      default: x-spiffe-id
+      description: Header name when propagateAsHeader = true.
+    # --- Optional audit response hook (observability only; no decision impact) ---
+    auditResponseHook:
+      type: boolean
+      default: false
+      description: >-
+        On the response, log and (optionally) echo the verified spiffe:// ID for audit/traceability.
+        Does NOT affect the authorization decision (final in the request phase). Observability only.
+    auditResponseHeader:
+      type: string
+      default: x-spiffe-id-verified
+      description: Response header carrying the verified spiffe:// ID when auditResponseHook = true.
+  required: []

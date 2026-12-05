@@ -1,0 +1,588 @@
+// SPIFFE/SVID Verification Policy (—
+// MuleSoft Omni Gateway.
+//
+// Authenticates the CALLER's workload identity at the gateway by verifying a SPIFFE SVID, then
+// exposes the verified `spiffe://` ID to the authorization layer (MCP ABAC / Cedar) as an auth
+// claim (and/or an opt-in header). INBOUND, REQUEST phase. Fails closed (enforce) or logs only
+// (observe). Optional audit RESPONSE hook (observability only; no decision impact).
+//
+// Two SVID types (config `svidType`: jwt | x509 | both):
+//   * JWT-SVID  — a JWS presented in a header (default: Authorization: Bearer). Verified against
+//     the SPIFFE trust bundle (a JWKS; keys with use="jwt-svid"), with mandatory aud + exp, and
+//     a `sub` that MUST be a valid spiffe:// id. Reuses the proven JWKS fetch+cache+rotation and
+//     JWS verification (jwk.rs + pdk-jwt-lib), same crypto core as the signature policy.
+//   * X.509-SVID — an mTLS client cert. The gateway's SSL-forwarding puts the client cert in
+//     `x-ssl-client-cert` and the chain-verify result in `x-ssl-client-verify`. We require
+//     verify=SUCCESS (chain already validated by the mTLS trust context) and parse the cert's
+//     single URI SAN = the spiffe:// id (SPIFFE requires exactly one URI SAN).
+//
+// Both paths converge on a verified `spiffe://` id, checked against an optional trust-domain
+// allowlist, then propagated.
+
+mod generated;
+mod jwk;
+mod spiffe;
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+
+use pdk::authentication::{Authentication, AuthenticationData, AuthenticationHandler};
+use pdk::cache::{Cache, CacheBuilder};
+use pdk::hl::*;
+use pdk::logger;
+
+use pdk_jwt_lib::api::model::{SigningAlgorithm, SigningKeyLength};
+use pdk_jwt_lib::api::SignatureValidator;
+
+use crate::generated::config::Config;
+use crate::jwk::Jwks;
+use crate::spiffe::{spiffe_trust_domain, valid_spiffe_id};
+
+const JWKS_TIMEOUT_MS: u64 = 5000;
+const JWKS_CACHE_ID: &str = "spiffe-bundle";
+
+// Flex SSL-forwarding headers (X.509-SVID path).
+const SSL_VERIFY_HEADER: &str = "x-ssl-client-verify";
+const SSL_CERT_HEADER: &str = "x-ssl-client-cert";
+
+/// Which SVID type(s) this policy accepts.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SvidType {
+    Jwt,
+    X509,
+    Both,
+}
+
+/// Where the JWT-SVID is read from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TokenSource {
+    Bearer,
+    CustomHeader,
+}
+
+/// Result of a verification attempt: the verified spiffe:// id, or a named rejection reason.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Verified(String),
+    Rejected(&'static str, String),
+}
+
+/// Resolved, validated settings (fail-closed at load).
+struct Settings {
+    svid_type: SvidType,
+    token_source: TokenSource,
+    token_header_name: String,
+    allowed_algorithms: Vec<String>,
+    bundle: Option<Service>,
+    jwks_ttl_secs: i64,
+    jwks_serve_stale: bool,
+    audience: Option<String>,
+    trust_domain_allowlist: Vec<String>,
+    enforce: bool,
+    reject_status: u32,
+    propagate_as_claim: bool,
+    claim_name: String,
+    propagate_as_header: bool,
+    header_name: String,
+    audit_response_hook: bool,
+    audit_response_header: String,
+}
+
+impl Settings {
+    fn from(c: &Config) -> Result<Self> {
+        let svid_type = match c.svid_type.as_deref().unwrap_or("jwt") {
+            "jwt" => SvidType::Jwt,
+            "x509" => SvidType::X509,
+            "both" => SvidType::Both,
+            other => return Err(anyhow!("invalid svidType '{other}' (jwt|x509|both)")),
+        };
+        let token_source = match c.token_source.as_deref().unwrap_or("bearer") {
+            "bearer" => TokenSource::Bearer,
+            "customHeader" => TokenSource::CustomHeader,
+            other => return Err(anyhow!("invalid tokenSource '{other}' (bearer|customHeader)")),
+        };
+        let enforce = match c.enforcement.as_deref().unwrap_or("enforce") {
+            "enforce" => true,
+            "observe" => false,
+            other => return Err(anyhow!("invalid enforcement '{other}' (enforce|observe)")),
+        };
+        let propagate_as_claim = c.propagate_as_claim.unwrap_or(true);
+        let propagate_as_header = c.propagate_as_header.unwrap_or(false);
+        if !propagate_as_claim && !propagate_as_header {
+            return Err(anyhow!(
+                "at least one of propagateAsClaim / propagateAsHeader must be true"
+            ));
+        }
+        // JWT-SVID requires a trust bundle + audience.
+        let needs_jwt = matches!(svid_type, SvidType::Jwt | SvidType::Both);
+        if needs_jwt {
+            if c.bundle_jwks_url.is_none() {
+                return Err(anyhow!("bundleJwksUrl is required when svidType includes jwt"));
+            }
+            if c.audience.as_deref().unwrap_or("").is_empty() {
+                return Err(anyhow!("audience is required when svidType includes jwt"));
+            }
+        }
+        Ok(Settings {
+            svid_type,
+            token_source,
+            token_header_name: c
+                .token_header_name
+                .clone()
+                .unwrap_or_else(|| "Authorization".to_string()),
+            allowed_algorithms: c.allowed_algorithms.clone().unwrap_or_else(|| {
+                vec![
+                    "ES256".into(),
+                    "ES384".into(),
+                    "RS256".into(),
+                    "RS384".into(),
+                    "RS512".into(),
+                ]
+            }),
+            bundle: c.bundle_jwks_url.clone(),
+            jwks_ttl_secs: c.jwks_cache_ttl_seconds.unwrap_or(300),
+            jwks_serve_stale: c.jwks_serve_stale_on_error.unwrap_or(true),
+            audience: c.audience.clone(),
+            trust_domain_allowlist: c.trust_domain_allowlist.clone().unwrap_or_default(),
+            enforce,
+            reject_status: c.reject_status_code.unwrap_or(401) as u32,
+            propagate_as_claim,
+            claim_name: c.claim_name.clone().unwrap_or_else(|| "spiffe_id".to_string()),
+            propagate_as_header,
+            header_name: c.header_name.clone().unwrap_or_else(|| "x-spiffe-id".to_string()),
+            audit_response_hook: c.audit_response_hook.unwrap_or(false),
+            audit_response_header: c
+                .audit_response_header
+                .clone()
+                .unwrap_or_else(|| "x-spiffe-id-verified".to_string()),
+        })
+    }
+
+    fn accepts_jwt(&self) -> bool {
+        matches!(self.svid_type, SvidType::Jwt | SvidType::Both)
+    }
+    fn accepts_x509(&self) -> bool {
+        matches!(self.svid_type, SvidType::X509 | SvidType::Both)
+    }
+}
+
+// ---------- JWT-SVID ----------
+
+/// Minimal JOSE header view (alg + kid) for candidate selection + anti-downgrade.
+struct JoseHeader {
+    alg: String,
+    kid: Option<String>,
+}
+
+fn parse_jose_header(token: &str) -> std::result::Result<JoseHeader, (&'static str, String)> {
+    let seg = token
+        .split('.')
+        .next()
+        .ok_or(("malformed_token", "not a JWS".to_string()))?;
+    let bytes = b64url_decode(seg).map_err(|e| ("malformed_token", e))?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| ("malformed_token", e.to_string()))?;
+    let alg = v
+        .get("alg")
+        .and_then(|a| a.as_str())
+        .ok_or(("malformed_token", "no alg".to_string()))?
+        .to_string();
+    let kid = v.get("kid").and_then(|k| k.as_str()).map(String::from);
+    Ok(JoseHeader { alg, kid })
+}
+
+fn b64url_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    URL_SAFE_NO_PAD.decode(s).map_err(|e| e.to_string())
+}
+
+/// Map a JWS `alg` string to the pdk-jwt-lib (SigningAlgorithm, SigningKeyLength).
+/// Note: the library's ES validator supports P-256/P-384 (ES256/ES384); ES512 (P-521) is not
+/// supported, so it is intentionally absent.
+fn alg_to_pdk(alg: &str) -> Option<(SigningAlgorithm, SigningKeyLength)> {
+    match alg {
+        "RS256" => Some((SigningAlgorithm::Rsa, SigningKeyLength::Len256)),
+        "RS384" => Some((SigningAlgorithm::Rsa, SigningKeyLength::Len384)),
+        "RS512" => Some((SigningAlgorithm::Rsa, SigningKeyLength::Len512)),
+        "ES256" => Some((SigningAlgorithm::Es, SigningKeyLength::Len256)),
+        "ES384" => Some((SigningAlgorithm::Es, SigningKeyLength::Len384)),
+        _ => None,
+    }
+}
+
+/// Verify a JWT-SVID: anti-downgrade on alg; resolve the signing key from the trust bundle
+/// (JWKS, use=jwt-svid) by kid; verify the JWS; enforce mandatory exp + aud; sub must be a valid
+/// spiffe:// id.
+async fn verify_jwt_svid(
+    token: &str,
+    s: &Settings,
+    now: i64,
+    http: &HttpClient,
+    cache: &dyn Cache,
+) -> Verdict {
+    let hdr = match parse_jose_header(token) {
+        Ok(h) => h,
+        Err((c, d)) => return Verdict::Rejected(c, d),
+    };
+    if hdr.alg.eq_ignore_ascii_case("none") || !s.allowed_algorithms.iter().any(|a| a == &hdr.alg) {
+        return Verdict::Rejected(
+            "alg_not_allowed",
+            format!("alg '{}' not in allowed set", hdr.alg),
+        );
+    }
+    let (sig_alg, key_len) = match alg_to_pdk(&hdr.alg) {
+        Some(x) => x,
+        None => return Verdict::Rejected("alg_not_allowed", format!("unsupported alg {}", hdr.alg)),
+    };
+    let service = match &s.bundle {
+        Some(sv) => sv,
+        None => return Verdict::Rejected("config_error", "no trust bundle".to_string()),
+    };
+    // Resolve verifying key PEM from the bundle (cache-first, rotation, optional serve-stale).
+    let pem = match resolve_bundle_pem(service, hdr.kid.as_deref(), s, http, cache, now).await {
+        Ok(pem) => pem,
+        Err((code, detail)) => return Verdict::Rejected(code, detail),
+    };
+    let validator = match SignatureValidator::new(sig_alg, key_len, pem) {
+        Ok(v) => v,
+        Err(e) => return Verdict::Rejected("key_error", format!("{e:?}")),
+    };
+    let claims = match validator.validate(token.to_string()) {
+        Ok(c) => c,
+        Err(e) => return Verdict::Rejected("invalid_signature", format!("{e:?}")),
+    };
+    // exp — mandatory per SPIFFE JWT-SVID spec.
+    match claims.expiration() {
+        Some(exp) => {
+            if now >= exp.timestamp() {
+                return Verdict::Rejected("expired", format!("exp={}", exp.timestamp()));
+            }
+        }
+        None => return Verdict::Rejected("missing_exp", "no exp claim".to_string()),
+    }
+    // aud — mandatory; our configured audience must be present.
+    let want_aud = s.audience.as_deref().unwrap_or("");
+    match claims.audience() {
+        Some(Ok(auds)) => {
+            if !auds.iter().any(|a| a == want_aud) {
+                return Verdict::Rejected(
+                    "aud_mismatch",
+                    format!("aud {auds:?} does not include '{want_aud}'"),
+                );
+            }
+        }
+        _ => return Verdict::Rejected("missing_aud", "no aud claim".to_string()),
+    }
+    // sub — the spiffe:// id.
+    let sub = match claims.subject() {
+        Some(s) => s,
+        None => return Verdict::Rejected("missing_sub", "no sub claim".to_string()),
+    };
+    finalize_spiffe_id(sub, s)
+}
+
+/// Resolve a verifying key (PEM) from the SPIFFE trust bundle JWKS: cache-first; refetch on
+/// miss/stale; optional serve-stale; select by kid; filter to use=jwt-svid; convert JWK->PEM.
+async fn resolve_bundle_pem(
+    service: &Service,
+    kid: Option<&str>,
+    s: &Settings,
+    http: &HttpClient,
+    cache: &dyn Cache,
+    now: i64,
+) -> std::result::Result<String, (&'static str, String)> {
+    let cache_key = service.uri().to_string();
+    let raw = cache.get(&cache_key);
+    let decoded = raw.as_deref().and_then(decode_entry);
+    let fresh = decoded
+        .as_ref()
+        .and_then(|(exp, body)| if now < *exp { Some(body.to_vec()) } else { None });
+
+    let body: Vec<u8> = if let Some(body) = fresh {
+        body
+    } else {
+        match fetch_jwks(service, http, JWKS_TIMEOUT_MS).await {
+            Ok(bytes) => {
+                let _ = cache.save(&cache_key, encode_entry(now + s.jwks_ttl_secs, &bytes));
+                bytes
+            }
+            Err(e) => match decoded {
+                Some((_, stale)) if s.jwks_serve_stale => {
+                    logger::warn!("SPIFFE bundle refetch failed for '{cache_key}'; serving STALE: {e}");
+                    stale.to_vec()
+                }
+                _ => return Err(("bundle_fetch_failed", e)),
+            },
+        }
+    };
+
+    let jwks = Jwks::parse(&body).map_err(|e| ("bundle_parse_failed", e))?;
+    // SPIFFE: only keys with use="jwt-svid" validate a JWT-SVID.
+    let key = jwks
+        .select_for_use(kid, "jwt-svid")
+        .ok_or_else(|| ("bundle_no_matching_key", format!("no jwt-svid JWK for kid={kid:?}")))?;
+    jwk::jwk_to_pem(key).map_err(|e| ("jwk_convert_failed", e))
+}
+
+async fn fetch_jwks(
+    service: &Service,
+    http: &HttpClient,
+    timeout_ms: u64,
+) -> std::result::Result<Vec<u8>, String> {
+    let resp = http
+        .request(service)
+        .headers(vec![("Accept", "application/json")])
+        .timeout(Duration::from_millis(timeout_ms))
+        .get()
+        .await
+        .map_err(|e| format!("bundle GET failed: {e:?}"))?;
+    let status = resp.status_code();
+    if status != 200 {
+        return Err(format!("bundle endpoint returned HTTP {status}"));
+    }
+    Ok(resp.body().to_vec())
+}
+
+// Cache entry envelope: 8-byte big-endian expiry (unix secs) + raw JWKS bytes.
+fn encode_entry(exp: i64, body: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(8 + body.len());
+    v.extend_from_slice(&exp.to_be_bytes());
+    v.extend_from_slice(body);
+    v
+}
+fn decode_entry(raw: &[u8]) -> Option<(i64, Vec<u8>)> {
+    if raw.len() < 8 {
+        return None;
+    }
+    let mut e = [0u8; 8];
+    e.copy_from_slice(&raw[..8]);
+    Some((i64::from_be_bytes(e), raw[8..].to_vec()))
+}
+
+// ---------- X.509-SVID ----------
+
+/// Verify an X.509-SVID presented via mTLS: require the gateway's chain-verify = SUCCESS, then
+/// parse the forwarded client cert and extract its single URI SAN = the spiffe:// id.
+fn verify_x509_svid(verify_hdr: Option<String>, cert_hdr: Option<String>, s: &Settings) -> Verdict {
+    match verify_hdr.as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("SUCCESS") => {}
+        Some(other) => {
+            return Verdict::Rejected("mtls_verify_failed", format!("x-ssl-client-verify={other}"))
+        }
+        None => {
+            return Verdict::Rejected(
+                "no_client_cert",
+                "no x-ssl-client-verify header (mTLS/SSL-forwarding not configured?)".to_string(),
+            )
+        }
+    }
+    let cert_pem = match cert_hdr {
+        Some(c) if !c.is_empty() => c,
+        _ => return Verdict::Rejected("no_client_cert", "no x-ssl-client-cert header".to_string()),
+    };
+    match spiffe::spiffe_id_from_cert(&cert_pem) {
+        Ok(id) => finalize_spiffe_id(id, s),
+        Err((code, detail)) => Verdict::Rejected(code, detail),
+    }
+}
+
+// ---------- shared: validate the spiffe:// id + trust-domain allowlist ----------
+
+fn finalize_spiffe_id(id: String, s: &Settings) -> Verdict {
+    if !valid_spiffe_id(&id) {
+        return Verdict::Rejected("invalid_spiffe_id", format!("'{id}' is not a valid SPIFFE ID"));
+    }
+    if !s.trust_domain_allowlist.is_empty() {
+        let td = spiffe_trust_domain(&id).unwrap_or_default();
+        if !s.trust_domain_allowlist.iter().any(|t| t == &td) {
+            return Verdict::Rejected(
+                "trust_domain_not_allowed",
+                format!("trust domain '{td}' not in allowlist"),
+            );
+        }
+    }
+    Verdict::Verified(id)
+}
+
+// ---------- filters ----------
+
+fn deny_body(code: &str) -> String {
+    format!("{{\"error\":\"spiffe_verification_failed\",\"reason\":\"{code}\"}}")
+}
+
+/// Build the authentication data that exposes the verified id as
+/// principal.properties.claims.<claim_name> for downstream MCP ABAC / Cedar.
+///
+/// The auth `properties` are a `pdk::script::Value`; we build the merged document in serde_json
+/// (which converts via `IntoValue` when handed to `AuthenticationData::new`), reading any existing
+/// claims from the prior auth context so we don't clobber it.
+fn auth_with_spiffe(
+    existing: Option<AuthenticationData>,
+    claim: &str,
+    id: &str,
+) -> AuthenticationData {
+    use pdk::script::Value as SValue;
+
+    // Seed the merged `claims` object from any existing claims (shallow copy of scalar/string
+    // entries is sufficient for our purpose; nested values are preserved via re-serialization).
+    let mut claims = serde_json::Map::new();
+    if let Some(data) = &existing {
+        if let Some(obj) = data.properties.as_object() {
+            if let Some(SValue::Object(existing_claims)) = obj.get("claims") {
+                for (k, v) in existing_claims {
+                    if let Ok(jv) = serde_json::to_value(v) {
+                        claims.insert(k.clone(), jv);
+                    }
+                }
+            }
+        }
+    }
+    claims.insert(claim.to_string(), serde_json::Value::String(id.to_string()));
+
+    let props = serde_json::json!({ "claims": serde_json::Value::Object(claims) });
+
+    let principal = existing
+        .as_ref()
+        .and_then(|d| d.principal.clone())
+        .or_else(|| Some(id.to_string()));
+    let client_id = existing.as_ref().and_then(|d| d.client_id.clone());
+    let client_name = existing.as_ref().and_then(|d| d.client_name.clone());
+
+    AuthenticationData::new(principal, client_id, client_name, props)
+}
+
+async fn request_filter(
+    rs: RequestState,
+    auth: &Authentication,
+    s: &Settings,
+    http: &HttpClient,
+    cache: &dyn Cache,
+) -> Flow<()> {
+    let now = chrono::Utc::now().timestamp();
+    let hs = rs.into_headers_state().await;
+    let h = |name: &str| hs.handler().header(name);
+
+    // Try JWT-SVID first (if enabled), then X.509-SVID (if enabled).
+    let mut verdict: Option<Verdict> = None;
+
+    if s.accepts_jwt() {
+        let token = extract_jwt(&h, s);
+        if let Some(tok) = token {
+            verdict = Some(verify_jwt_svid(&tok, s, now, http, cache).await);
+        }
+    }
+    // If JWT wasn't present/verified and X.509 is allowed, try the cert path.
+    let jwt_ok = matches!(verdict, Some(Verdict::Verified(_)));
+    if !jwt_ok && s.accepts_x509() {
+        let v = verify_x509_svid(h(SSL_VERIFY_HEADER), h(SSL_CERT_HEADER), s);
+        // Prefer an X.509 success; otherwise keep whichever rejection is more informative.
+        if matches!(v, Verdict::Verified(_)) || verdict.is_none() {
+            verdict = Some(v);
+        }
+    }
+
+    let verdict = verdict.unwrap_or_else(|| {
+        Verdict::Rejected("no_svid", "no SVID presented (no token, no client cert)".to_string())
+    });
+
+    match verdict {
+        Verdict::Verified(id) => {
+            logger::info!("SPIFFE verified: {id}");
+            if s.propagate_as_claim {
+                let existing = auth.authentication();
+                let data = auth_with_spiffe(existing, &s.claim_name, &id);
+                auth.set_authentication(Some(&data));
+            }
+            if s.propagate_as_header {
+                let _ = hs.handler().set_header(&s.header_name, &id);
+            }
+            Flow::Continue(())
+        }
+        Verdict::Rejected(code, detail) => {
+            if s.enforce {
+                logger::warn!("SPIFFE DENIED [{code}]: {detail}");
+                Flow::Break(
+                    Response::new(s.reject_status)
+                        .with_headers(vec![(
+                            "Content-Type".to_string(),
+                            "application/json".to_string(),
+                        )])
+                        .with_body(deny_body(code)),
+                )
+            } else {
+                logger::warn!("SPIFFE VIOLATION (observe) [{code}]: {detail}");
+                Flow::Continue(())
+            }
+        }
+    }
+}
+
+fn extract_jwt(h: &dyn Fn(&str) -> Option<String>, s: &Settings) -> Option<String> {
+    match s.token_source {
+        TokenSource::Bearer => {
+            let v = h("authorization")?;
+            let t = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))?;
+            Some(t.trim().to_string())
+        }
+        TokenSource::CustomHeader => {
+            let v = h(&s.token_header_name.to_ascii_lowercase())?;
+            let t = v.strip_prefix("Bearer ").unwrap_or(&v);
+            Some(t.trim().to_string())
+        }
+    }
+}
+
+/// Optional audit response hook: echo the verified spiffe id (read back from the auth context)
+/// into a response header + log. Observability only; never changes the decision.
+async fn response_filter(rs: ResponseState, auth: &Authentication, s: &Settings) {
+    if !s.audit_response_hook {
+        return;
+    }
+    // Read the verified id back from the auth context (pdk::script::Value → as_object).
+    let id = auth.authentication().and_then(|d| {
+        d.properties
+            .as_object()
+            .and_then(|o| o.get("claims"))
+            .and_then(|c| c.as_object())
+            .and_then(|cl| cl.get(&s.claim_name))
+            .and_then(|v| v.as_str().map(String::from))
+    });
+    if let Some(id) = id {
+        let hs = rs.into_headers_state().await;
+        let _ = hs.handler().set_header(&s.audit_response_header, &id);
+        logger::info!("SPIFFE audit: request served for verified identity {id}");
+    }
+}
+
+#[entrypoint]
+pub async fn configure(
+    launcher: Launcher,
+    cache_builder: CacheBuilder,
+    Configuration(bytes): Configuration,
+) -> Result<()> {
+    let config: Config = serde_json::from_slice(&bytes).map_err(|err| {
+        anyhow!(
+            "Failed to parse configuration '{}'. Cause: {}",
+            String::from_utf8_lossy(&bytes),
+            err
+        )
+    })?;
+    let settings = Rc::new(Settings::from(&config)?);
+    let cache: Rc<dyn Cache> = Rc::new(cache_builder.new(JWKS_CACHE_ID.to_string()).build());
+
+    let (sreq, creq) = (settings.clone(), cache.clone());
+    let sres = settings.clone();
+    let filter = on_request(move |rs, auth: Authentication, http: HttpClient| {
+        let (s, c) = (sreq.clone(), creq.clone());
+        async move { request_filter(rs, &auth, &s, &http, c.as_ref()).await }
+    })
+    .on_response(move |rs, auth: Authentication| {
+        let s = sres.clone();
+        async move { response_filter(rs, &auth, &s).await }
+    });
+
+    launcher.launch(filter).await?;
+    Ok(())
+}

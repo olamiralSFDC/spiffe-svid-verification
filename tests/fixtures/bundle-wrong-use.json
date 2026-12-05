@@ -1,0 +1,13 @@
+{
+  "keys": [
+    {
+      "alg": "ES256",
+      "crv": "P-256",
+      "kid": "td-key-1",
+      "kty": "EC",
+      "use": "x509-svid",
+      "x": "00nRs6blcNyDK6RwxCsKJL5SEIXG6zv0RME4ATIQVuI",
+      "y": "YLGMB3yGOk0XNgV8HG3KLY95DTae2rwJvOna4arq43s"
+    }
+  ]
+}

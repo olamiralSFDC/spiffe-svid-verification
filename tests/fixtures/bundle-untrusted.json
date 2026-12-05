@@ -1,0 +1,13 @@
+{
+  "keys": [
+    {
+      "alg": "ES256",
+      "crv": "P-256",
+      "kid": "td-key-1",
+      "kty": "EC",
+      "use": "jwt-svid",
+      "x": "_XVanBLs49P5I5xdeLKmS3LjzBhJk7_kcr84FS3_fYU",
+      "y": "BAb4w1PT6ypmQPXQDzHg42AqxY2C_GbpuyXhX_f4DF0"
+    }
+  ]
+}
