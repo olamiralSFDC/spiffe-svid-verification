@@ -6,13 +6,9 @@ metadata:
     title: SPIFFE/SVID Verification
     category: Custom
     description: >-
-      Authenticates the CALLER's workload identity at the gateway by verifying a SPIFFE SVID, then
-      exposes the verified spiffe:// ID to the authorization layer (MCP ABAC / Cedar). Inbound,
-      request-phase. Two SVID types: JWT-SVID (a JWS validated against the SPIFFE trust bundle /
-      JWKS — reuses the proven JWKS fetch+cache+rotation path) and X.509-SVID (mTLS client cert; the
-      spiffe:// ID is the single URI SAN, read from the gateway's forwarded client-cert header).
-      Fails closed (enforce) or logs only (observe). The verified ID is propagated as a claim
-      (default, internal auth context) and/or an opt-in header. Optional audit response hook.
+      Verifies SPIFFE SVIDs at the gateway: JWT-SVID (JWS validated against the SPIFFE trust bundle
+      JWKS) and X.509-SVID (mTLS client cert; URI SAN). Fail-closed by default; propagates the
+      verified spiffe:// ID as a claim for MCP ABAC / Cedar.
     metadata/interfaceScope: api,resource
 spec:
   extends:
@@ -100,6 +96,8 @@ spec:
     rejectStatusCode:
       type: integer
       default: 401
+      minimum: 400
+      maximum: 599
       description: HTTP status returned on a rejected (enforced) verification.
     # --- Output: how the verified spiffe:// ID reaches the authorization layer ---
     # No RFC defines this propagation; it is configurable. At least one must be enabled.
