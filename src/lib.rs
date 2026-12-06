@@ -101,7 +101,11 @@ impl Settings {
         let token_source = match c.token_source.as_deref().unwrap_or("bearer") {
             "bearer" => TokenSource::Bearer,
             "customHeader" => TokenSource::CustomHeader,
-            other => return Err(anyhow!("invalid tokenSource '{other}' (bearer|customHeader)")),
+            other => {
+                return Err(anyhow!(
+                    "invalid tokenSource '{other}' (bearer|customHeader)"
+                ))
+            }
         };
         let enforce = match c.enforcement.as_deref().unwrap_or("enforce") {
             "enforce" => true,
@@ -119,7 +123,9 @@ impl Settings {
         let needs_jwt = matches!(svid_type, SvidType::Jwt | SvidType::Both);
         if needs_jwt {
             if c.bundle_jwks_url.is_none() {
-                return Err(anyhow!("bundleJwksUrl is required when svidType includes jwt"));
+                return Err(anyhow!(
+                    "bundleJwksUrl is required when svidType includes jwt"
+                ));
             }
             if c.audience.as_deref().unwrap_or("").is_empty() {
                 return Err(anyhow!("audience is required when svidType includes jwt"));
@@ -147,11 +153,27 @@ impl Settings {
             audience: c.audience.clone(),
             trust_domain_allowlist: c.trust_domain_allowlist.clone().unwrap_or_default(),
             enforce,
-            reject_status: c.reject_status_code.unwrap_or(401) as u32,
+            reject_status: {
+                let raw = c.reject_status_code.unwrap_or(401);
+                if !(400..=599).contains(&raw) {
+                    logger::warn!(
+                        "rejectStatusCode {raw} is out of range [400,599]; falling back to 401"
+                    );
+                    401
+                } else {
+                    raw as u32
+                }
+            },
             propagate_as_claim,
-            claim_name: c.claim_name.clone().unwrap_or_else(|| "spiffe_id".to_string()),
+            claim_name: c
+                .claim_name
+                .clone()
+                .unwrap_or_else(|| "spiffe_id".to_string()),
             propagate_as_header,
-            header_name: c.header_name.clone().unwrap_or_else(|| "x-spiffe-id".to_string()),
+            header_name: c
+                .header_name
+                .clone()
+                .unwrap_or_else(|| "x-spiffe-id".to_string()),
             audit_response_hook: c.audit_response_hook.unwrap_or(false),
             audit_response_header: c
                 .audit_response_header
@@ -234,7 +256,9 @@ async fn verify_jwt_svid(
     }
     let (sig_alg, key_len) = match alg_to_pdk(&hdr.alg) {
         Some(x) => x,
-        None => return Verdict::Rejected("alg_not_allowed", format!("unsupported alg {}", hdr.alg)),
+        None => {
+            return Verdict::Rejected("alg_not_allowed", format!("unsupported alg {}", hdr.alg))
+        }
     };
     let service = match &s.bundle {
         Some(sv) => sv,
@@ -296,9 +320,13 @@ async fn resolve_bundle_pem(
     let cache_key = service.uri().to_string();
     let raw = cache.get(&cache_key);
     let decoded = raw.as_deref().and_then(decode_entry);
-    let fresh = decoded
-        .as_ref()
-        .and_then(|(exp, body)| if now < *exp { Some(body.to_vec()) } else { None });
+    let fresh = decoded.as_ref().and_then(|(exp, body)| {
+        if now < *exp {
+            Some(body.to_vec())
+        } else {
+            None
+        }
+    });
 
     let body: Vec<u8> = if let Some(body) = fresh {
         body
@@ -310,7 +338,9 @@ async fn resolve_bundle_pem(
             }
             Err(e) => match decoded {
                 Some((_, stale)) if s.jwks_serve_stale => {
-                    logger::warn!("SPIFFE bundle refetch failed for '{cache_key}'; serving STALE: {e}");
+                    logger::warn!(
+                        "SPIFFE bundle refetch failed for '{cache_key}'; serving STALE: {e}"
+                    );
                     stale.to_vec()
                 }
                 _ => return Err(("bundle_fetch_failed", e)),
@@ -320,9 +350,12 @@ async fn resolve_bundle_pem(
 
     let jwks = Jwks::parse(&body).map_err(|e| ("bundle_parse_failed", e))?;
     // SPIFFE: only keys with use="jwt-svid" validate a JWT-SVID.
-    let key = jwks
-        .select_for_use(kid, "jwt-svid")
-        .ok_or_else(|| ("bundle_no_matching_key", format!("no jwt-svid JWK for kid={kid:?}")))?;
+    let key = jwks.select_for_use(kid, "jwt-svid").ok_or_else(|| {
+        (
+            "bundle_no_matching_key",
+            format!("no jwt-svid JWK for kid={kid:?}"),
+        )
+    })?;
     jwk::jwk_to_pem(key).map_err(|e| ("jwk_convert_failed", e))
 }
 
@@ -392,7 +425,10 @@ fn verify_x509_svid(verify_hdr: Option<String>, cert_hdr: Option<String>, s: &Se
 
 fn finalize_spiffe_id(id: String, s: &Settings) -> Verdict {
     if !valid_spiffe_id(&id) {
-        return Verdict::Rejected("invalid_spiffe_id", format!("'{id}' is not a valid SPIFFE ID"));
+        return Verdict::Rejected(
+            "invalid_spiffe_id",
+            format!("'{id}' is not a valid SPIFFE ID"),
+        );
     }
     if !s.trust_domain_allowlist.is_empty() {
         let td = spiffe_trust_domain(&id).unwrap_or_default();
@@ -484,7 +520,10 @@ async fn request_filter(
     }
 
     let verdict = verdict.unwrap_or_else(|| {
-        Verdict::Rejected("no_svid", "no SVID presented (no token, no client cert)".to_string())
+        Verdict::Rejected(
+            "no_svid",
+            "no SVID presented (no token, no client cert)".to_string(),
+        )
     });
 
     match verdict {
@@ -496,7 +535,7 @@ async fn request_filter(
                 auth.set_authentication(Some(&data));
             }
             if s.propagate_as_header {
-                let _ = hs.handler().set_header(&s.header_name, &id);
+                hs.handler().set_header(&s.header_name, &id);
             }
             Flow::Continue(())
         }
@@ -523,7 +562,9 @@ fn extract_jwt(h: &dyn Fn(&str) -> Option<String>, s: &Settings) -> Option<Strin
     match s.token_source {
         TokenSource::Bearer => {
             let v = h("authorization")?;
-            let t = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))?;
+            let t = v
+                .strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))?;
             Some(t.trim().to_string())
         }
         TokenSource::CustomHeader => {
@@ -551,7 +592,7 @@ async fn response_filter(rs: ResponseState, auth: &Authentication, s: &Settings)
     });
     if let Some(id) = id {
         let hs = rs.into_headers_state().await;
-        let _ = hs.handler().set_header(&s.audit_response_header, &id);
+        hs.handler().set_header(&s.audit_response_header, &id);
         logger::info!("SPIFFE audit: request served for verified identity {id}");
     }
 }
