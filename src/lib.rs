@@ -42,6 +42,8 @@ use crate::spiffe::{spiffe_trust_domain, valid_spiffe_id};
 
 const JWKS_TIMEOUT_MS: u64 = 5000;
 const JWKS_CACHE_ID: &str = "spiffe-bundle";
+const BUNDLE_BACKOFF_KEY_PREFIX: &str = "spiffe-bundle-backoff:";
+const BUNDLE_BACKOFF_TTL_SECS: i64 = 30;
 
 // Flex SSL-forwarding headers (X.509-SVID path).
 const SSL_VERIFY_HEADER: &str = "x-ssl-client-verify";
@@ -302,6 +304,11 @@ async fn verify_jwt_svid(
 /// Resolve a verifying key (PEM) from the SPIFFE trust bundle JWKS: cache-first; refetch on
 /// miss/stale; optional serve-stale (with max staleness cutoff); select by kid; filter to
 /// use=jwt-svid; convert JWK->PEM.
+///
+/// A 30-second backoff flag (keyed `"spiffe-bundle-backoff:{url}"`) is set after any fetch
+/// failure (network error, non-200, or parse failure).  While the flag is live, the fetch is
+/// skipped: stale keys are served when `jwksServeStaleOnError=true`, otherwise the last error
+/// is returned immediately — preventing endpoint hammering during an outage.
 async fn resolve_bundle_pem(
     service: &Service,
     kid: Option<&str>,
@@ -311,6 +318,7 @@ async fn resolve_bundle_pem(
     now: i64,
 ) -> std::result::Result<String, (&'static str, String)> {
     let cache_key = service.uri().to_string();
+    let backoff_key = format!("{BUNDLE_BACKOFF_KEY_PREFIX}{cache_key}");
     let raw = cache.get(&cache_key);
     let decoded = raw.as_deref().and_then(decode_entry);
     let fresh = decoded.as_ref().and_then(
@@ -326,29 +334,61 @@ async fn resolve_bundle_pem(
     let body: Vec<u8> = if let Some(ref body) = fresh {
         body.clone()
     } else {
-        match fetch_jwks(service, http, JWKS_TIMEOUT_MS).await {
-            Ok(bytes) => bytes,
-            Err(e) => match decoded {
-                Some((_, stored_at, ref stale)) if s.jwks_serve_stale => {
-                    // Fail-closed when the stale entry exceeds the maximum staleness limit.
-                    if stale_exceeds_limit(now, stored_at, s.bundle_max_stale_secs) {
-                        let age = now.saturating_sub(stored_at);
-                        return Err((
-                            "bundle_fetch_failed",
-                            format!(
-                                "bundle refetch failed and stale entry exceeds max staleness \
-                                 ({age}s > {}s): {e}",
-                                s.bundle_max_stale_secs
-                            ),
-                        ));
-                    }
-                    logger::warn!(
-                        "SPIFFE bundle refetch failed for '{cache_key}'; serving STALE: {e}"
-                    );
+        // Check backoff flag: if a previous fetch recently failed, skip the fetch.
+        let in_backoff = cache
+            .get(&backoff_key)
+            .as_deref()
+            .and_then(decode_entry)
+            .is_some_and(|(exp, _, _)| now < exp);
+
+        if in_backoff {
+            logger::warn!("SPIFFE bundle fetch suppressed by backoff for '{cache_key}'");
+            match decoded {
+                Some((_, _, ref stale)) if s.jwks_serve_stale => {
+                    logger::warn!("SPIFFE bundle backoff active for '{cache_key}'; serving STALE");
                     stale.to_vec()
                 }
-                _ => return Err(("bundle_fetch_failed", e)),
-            },
+                _ => {
+                    return Err((
+                        "bundle_fetch_failed",
+                        format!("backoff active; bundle endpoint '{cache_key}' recently failed"),
+                    ))
+                }
+            }
+        } else {
+            match fetch_jwks(service, http, JWKS_TIMEOUT_MS).await {
+                Ok(bytes) => {
+                    // Clear any stale backoff flag on success.
+                    let _ = cache.delete(&backoff_key);
+                    bytes
+                }
+                Err(e) => {
+                    // Record backoff flag so the next BUNDLE_BACKOFF_TTL_SECS seconds skip the fetch.
+                    let _ = cache
+                        .save(&backoff_key, encode_entry(now + BUNDLE_BACKOFF_TTL_SECS, now, b"1"));
+                    match decoded {
+                        Some((_, stored_at, ref stale)) if s.jwks_serve_stale => {
+                            // Fail-closed when the stale entry exceeds the maximum staleness limit.
+                            if stale_exceeds_limit(now, stored_at, s.bundle_max_stale_secs) {
+                                let age = now.saturating_sub(stored_at);
+                                return Err((
+                                    "bundle_fetch_failed",
+                                    format!(
+                                        "bundle refetch failed and stale entry exceeds max \
+                                         staleness ({age}s > {}s): {e}",
+                                        s.bundle_max_stale_secs
+                                    ),
+                                ));
+                            }
+                            logger::warn!(
+                                "SPIFFE bundle refetch failed for '{cache_key}'; serving STALE: {e}"
+                            );
+                            stale.to_vec()
+                        }
+                        _ => return Err(("bundle_fetch_failed", e)),
+                    }
+                }
+            }
         }
     };
 
@@ -920,5 +960,68 @@ mod tests {
             body.contains("jws_not_yet_valid"),
             "rejection reason must be jws_not_yet_valid, got: {body}"
         );
+    }
+
+    // ---- backoff flag logic ----
+
+    /// Simulates the cache state that would exist after a failed fetch:
+    ///   1. The main bundle key is absent (or stale — expired).
+    ///   2. The backoff key is present and not yet expired.
+    ///
+    /// A second "request" at `now` should see the backoff flag as active.
+    #[test]
+    fn backoff_flag_seen_as_active_within_ttl() {
+        let cache = MapCache::new();
+        let now: i64 = 1_000_000;
+
+        // Simulate: failed fetch writes the backoff flag (3-param encode_entry).
+        let backoff_key = format!("{BUNDLE_BACKOFF_KEY_PREFIX}https://example.com/jwks");
+        cache.save(&backoff_key, encode_entry(now + BUNDLE_BACKOFF_TTL_SECS, now, b"1")).unwrap();
+
+        // A second request at `now` checks the flag.
+        let in_backoff = cache
+            .get(&backoff_key)
+            .as_deref()
+            .and_then(decode_entry)
+            .is_some_and(|(exp, _, _)| now < exp);
+
+        assert!(in_backoff, "backoff flag written after failure must be active immediately");
+    }
+
+    #[test]
+    fn backoff_flag_expires_after_ttl() {
+        let cache = MapCache::new();
+        let now: i64 = 1_000_000;
+
+        let backoff_key = format!("{BUNDLE_BACKOFF_KEY_PREFIX}https://example.com/jwks");
+        // Write flag that expired 1 second ago.
+        cache
+            .save(
+                &backoff_key,
+                encode_entry(now - 1, now - 31, b"1"), // exp is in the past
+            )
+            .unwrap();
+
+        let in_backoff = cache
+            .get(&backoff_key)
+            .as_deref()
+            .and_then(decode_entry)
+            .is_some_and(|(exp, _, _)| now < exp);
+
+        assert!(!in_backoff, "expired backoff flag must not suppress fetch");
+    }
+
+    /// Verifies the TTL constant is the documented 30 seconds.
+    #[test]
+    fn backoff_ttl_is_30_seconds() {
+        assert_eq!(BUNDLE_BACKOFF_TTL_SECS, 30);
+    }
+
+    /// Verifies the backoff key prefix is the documented value.
+    #[test]
+    fn backoff_key_prefix_matches_spec() {
+        assert_eq!(BUNDLE_BACKOFF_KEY_PREFIX, "spiffe-bundle-backoff:");
+        let key = format!("{BUNDLE_BACKOFF_KEY_PREFIX}https://x.example/jwks");
+        assert_eq!(key, "spiffe-bundle-backoff:https://x.example/jwks");
     }
 }
