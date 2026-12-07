@@ -269,6 +269,15 @@ async fn verify_jwt_svid(
         }
         None => return Verdict::Rejected("missing_exp", "no exp claim".to_string()),
     }
+    // nbf — optional per spec; if present, reject tokens not yet valid.
+    if let Some(nbf) = claims.not_before() {
+        if now < nbf.timestamp() {
+            return Verdict::Rejected(
+                "jws_not_yet_valid",
+                format!("nbf={} now={now}", nbf.timestamp()),
+            );
+        }
+    }
     // aud — mandatory; our configured audience must be present.
     let want_aud = s.audience.as_deref().unwrap_or("");
     match claims.audience() {
@@ -819,5 +828,97 @@ mod tests {
             "cache body must still be the original valid JWKS, not the malformed response"
         );
         assert!(Jwks::parse(&body_after).is_ok(), "re-parsed cache body must still be valid JWKS");
+    }
+
+    // ---- nbf: reject JWT-SVID with not-before in the future ----
+
+    #[test]
+    fn jwt_svid_nbf_in_future_is_rejected() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use chrono::{TimeZone, Utc};
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        use p256::pkcs8::DecodePublicKey;
+        use pdk_jwt_lib::api::model::{
+            JWTClaims as PdkJwtClaims, SigningAlgorithm, SigningKeyLength,
+        };
+        use pdk_jwt_lib::api::JwtGenerator;
+        use pdk_unit::{
+            TraceBackend, UnitHttpMessage, UnitHttpRequest, UnitHttpResponse, UnitTestBuilder,
+        };
+        use serde_json::{json, Value};
+        use std::collections::HashMap;
+
+        const TRUSTED_PRIV: &str = include_str!("../tests/keys/trusted-ec-private-pkcs8.pem");
+        const TRUSTED_PUB: &str = include_str!("../tests/keys/trusted-ec-public.pem");
+        const SPIFFE_ID: &str = "spiffe://bv.com.br/ns/payments/sa/checkout";
+        const AUDIENCE: &str = "spiffe://bv.com.br/mcp-gateway";
+        const KID: &str = "td-key-1";
+
+        // Build the SPIFFE trust bundle (JWKS) with the trusted public key.
+        let pk = p256::PublicKey::from_public_key_pem(TRUSTED_PUB).unwrap();
+        let ep = pk.to_sec1_point(false);
+        let jwk = json!({
+            "kty": "EC", "crv": "P-256", "use": "jwt-svid", "alg": "ES256", "kid": KID,
+            "x": URL_SAFE_NO_PAD.encode(ep.x().unwrap()),
+            "y": URL_SAFE_NO_PAD.encode(ep.y().unwrap()),
+        });
+        let bundle = json!({ "keys": [jwk] }).to_string();
+
+        // Mint a JWT-SVID whose exp is valid but nbf is 1 hour in the future.
+        let now = Utc::now().timestamp();
+        let exp = Utc.timestamp_opt(now + 7200, 0).unwrap();
+        let nbf = Utc.timestamp_opt(now + 3600, 0).unwrap(); // not yet valid
+
+        let mut claims: HashMap<String, Value> = HashMap::new();
+        claims.insert("sub".into(), Value::String(SPIFFE_ID.into()));
+        claims.insert("aud".into(), Value::String(AUDIENCE.into()));
+        let mut headers: HashMap<String, Value> = HashMap::new();
+        headers.insert("alg".into(), Value::String("ES256".into()));
+        headers.insert("kid".into(), Value::String(KID.into()));
+        let c = PdkJwtClaims::new(Some(exp), Some(nbf), None, claims, headers).unwrap();
+        let g = JwtGenerator::new(SigningAlgorithm::Es, SigningKeyLength::Len256, TRUSTED_PRIV)
+            .unwrap();
+        let token = g.jwt(c).unwrap();
+
+        let policy_config = json!({
+            "svidType": "jwt",
+            "tokenSource": "bearer",
+            "allowedAlgorithms": ["ES256"],
+            "bundleJwksUrl": "http://bundle-host/spiffe-bundle",
+            "audience": AUDIENCE,
+            "enforcement": "enforce",
+            "rejectStatusCode": 401,
+            "propagateAsClaim": true,
+            "claimName": "spiffe_id"
+        })
+        .to_string();
+
+        let bundle_backend = TraceBackend::new(
+            UnitHttpResponse::new(200)
+                .with_header("content-type", "application/json")
+                .with_body(bundle.into_bytes()),
+        );
+
+        let mut tester = UnitTestBuilder::default()
+            .with_config(policy_config)
+            .with_http_upstream_from_authority("bundle-host", bundle_backend)
+            .with_entrypoint(crate::configure);
+
+        let request = UnitHttpRequest::get()
+            .with_header(":path", "/mcp/")
+            .with_header("authorization", format!("Bearer {}", token.trim()));
+
+        let response = tester.request(request);
+        assert_eq!(
+            response.status_code(),
+            401,
+            "JWT-SVID with nbf in the future must be rejected with 401"
+        );
+        let body = String::from_utf8_lossy(response.body());
+        assert!(
+            body.contains("jws_not_yet_valid"),
+            "rejection reason must be jws_not_yet_valid, got: {body}"
+        );
     }
 }

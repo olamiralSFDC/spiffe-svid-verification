@@ -185,6 +185,8 @@ A JWT-SVID is a compact JWS (JSON Web Signature) that encodes a workload's SPIFF
 
 **Trust bundle refresh:** The bundle is fetched once at first use, cached for `jwksCacheTtlSeconds`, then refreshed automatically. This supports key rotation without policy redeployment — publish a new key to the trust bundle and the policy picks it up on the next cache expiry.
 
+**Replay window:** A JWT-SVID can be replayed by anyone who captures it until its `exp` claim expires. The replay window equals `(exp - now)`. To minimize exposure: use short-lived SVIDs (SPIRE default is 1 hour; consider lower for sensitive contexts), always use TLS on the channel, and rotate SVIDs frequently. The policy also enforces the `nbf` (not-before) claim when present: a token whose `nbf` is in the future is rejected with `jws_not_yet_valid`.
+
 ### X.509-SVID
 
 An X.509-SVID is an mTLS client certificate whose workload identity is encoded in a URI Subject Alternative Name (SAN). The SPIFFE specification requires exactly one URI SAN in the leaf certificate, and that URI must be a valid `spiffe://` ID.
