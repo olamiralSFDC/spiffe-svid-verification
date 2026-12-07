@@ -63,6 +63,14 @@ fn run(config: serde_json::Value, verify: Option<&str>, cert: Option<&str>) -> U
 #[test]
 fn valid_svid_allows() {
     // Valid X.509-SVID (verify=SUCCESS, single spiffe:// URI SAN) → verified → request passes.
+    //
+    // NOTE on why this test passes with a self-signed cert: the policy does NOT perform chain
+    // validation itself. It trusts the x-ssl-client-verify: SUCCESS header, which in production is
+    // set exclusively by the gateway's TLS terminator after a successful mTLS handshake. Here the
+    // test framework simulates that header directly — the same value a correctly configured gateway
+    // would set — which is why the self-signed fixture cert verifies. The security property (that
+    // only the TLS terminator can assert SUCCESS) depends entirely on the gateway being configured
+    // to strip any client-supplied x-ssl-* headers before the policy runs. See DOCUMENTATION.md.
     let resp = run(cfg_x509(), Some("SUCCESS"), Some(SVID_SPIFFE));
     assert_eq!(resp.status_code(), ALLOWED, "valid X.509-SVID should pass");
 }

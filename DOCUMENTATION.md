@@ -108,7 +108,7 @@ A2A (Agent-to-Agent) traffic is standard HTTP regardless of spec version (v0.3 o
 |---|---|
 | **SPIFFE runtime** | The calling workload must hold a valid SVID issued by a SPIFFE-compliant runtime (e.g. SPIRE). The gateway does not issue SVIDs. |
 | **JWT-SVID** | A reachable SPIFFE trust bundle endpoint (`bundleJwksUrl`). The bundle is a JWKS; keys with `"use": "jwt-svid"` are used for verification. |
-| **X.509-SVID** | mTLS configured on the gateway so the client certificate is forwarded by the TLS terminator in `x-ssl-client-cert` (PEM, URL-percent-encoded) and the chain verification result in `x-ssl-client-verify` (`SUCCESS` = valid chain). |
+| **X.509-SVID** | mTLS configured on the gateway so the client certificate is forwarded by the TLS terminator in `x-ssl-client-cert` (PEM, URL-percent-encoded) and the chain verification result in `x-ssl-client-verify` (`SUCCESS` = valid chain). **⚠️ Security requirement:** the gateway MUST strip client-supplied `x-ssl-client-cert` and `x-ssl-client-verify` headers and only set them after mTLS certificate verification. Without this, a caller could forge their SPIFFE identity by sending these headers directly. |
 | **Omni Gateway** | Flex gateway v1.11.0 or later. |
 
 ---

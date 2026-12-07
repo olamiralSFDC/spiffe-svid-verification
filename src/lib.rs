@@ -78,6 +78,9 @@ struct Settings {
     bundle: Option<Service>,
     jwks_ttl_secs: i64,
     jwks_serve_stale: bool,
+    /// Maximum seconds to serve a stale bundle when the endpoint is unreachable. 0 = unlimited.
+    /// Ignored when jwks_serve_stale is false.
+    bundle_max_stale_secs: i64,
     audience: Option<String>,
     trust_domain_allowlist: Vec<String>,
     enforce: bool,
@@ -398,6 +401,10 @@ fn decode_entry(raw: &[u8]) -> Option<(i64, Vec<u8>)> {
 
 /// Verify an X.509-SVID presented via mTLS: require the gateway's chain-verify = SUCCESS, then
 /// parse the forwarded client cert and extract its single URI SAN = the spiffe:// id.
+///
+/// SECURITY: This policy trusts the x-ssl-client-verify: SUCCESS header set by the gateway's TLS
+/// terminator. The gateway MUST be configured to strip client-supplied x-ssl-* headers and only
+/// set them after successful mTLS verification. See DOCUMENTATION.md.
 fn verify_x509_svid(verify_hdr: Option<String>, cert_hdr: Option<String>, s: &Settings) -> Verdict {
     match verify_hdr.as_deref() {
         Some(v) if v.eq_ignore_ascii_case("SUCCESS") => {}
