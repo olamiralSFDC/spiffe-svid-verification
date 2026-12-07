@@ -32,7 +32,8 @@ Workload identity verification at the gateway — authenticates the caller's SPI
    - [A2A — JWT-SVID with a custom header](#a2a--jwt-svid-with-a-custom-header)
    - [Safe rollout with observe mode](#safe-rollout-with-observe-mode)
 8. [Build and publish](#build-and-publish)
-9. [Troubleshooting](#troubleshooting)
+9. [FAQ & See Also](#faq--see-also)
+10. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -450,6 +451,73 @@ Apply the **definition** asset in API Manager, not the `-flex` implementation as
 3. Set `propagateAsClaim = true` (default) so the verified `spiffe://` ID is available to downstream policies.
 4. Add MCP Simplified ABAC at order 2 to gate tool access by `claims.spiffe_id`.
 5. Start with `enforcement: observe`, validate the logs, then switch to `enforce`.
+
+---
+
+## FAQ & See Also
+
+### Frequently asked questions
+
+**Q: Where does the caller get a SPIFFE SVID?**
+
+A: From a SPIFFE-compliant runtime such as [SPIRE](https://spiffe.io/docs/latest/spire-about/). This policy *verifies* a SVID that the calling workload already holds; it does not issue SVIDs. The workload must be enrolled with a SPIFFE runtime before it can present a verifiable identity to the gateway.
+
+---
+
+**Q: What happens when the trust bundle endpoint is down?**
+
+A: If `jwksServeStaleOnError = true` (the default), the policy serves the last cached copy of the trust bundle and logs a warning. Verification continues using the stale keys. The stale bundle expires after `bundleMaxStaleSecs` (default 86400 seconds / 24 hours); once the stale window is exceeded the policy falls back to its `enforcement` setting — it fails closed in `enforce` mode. Set `jwksServeStaleOnError = false` for strict freshness: any refetch failure is treated as unavailability and the request is rejected.
+
+---
+
+**Q: Why does X.509-SVID trust the `x-ssl-*` headers?**
+
+A: Those headers are set by the gateway's own TLS terminator after it completes the mTLS handshake and verifies the client certificate chain. The policy trusts them because they originate from within the gateway infrastructure. **The gateway must be configured to strip any client-supplied `x-ssl-client-verify` and `x-ssl-client-cert` headers from inbound requests** before the TLS terminator adds its own. Without that stripping, an attacker could forge a passing `x-ssl-client-verify: SUCCESS` header and bypass mTLS verification. This is a standard SSL-forwarding security requirement in Flex Gateway.
+
+---
+
+**Q: What about a conflict with the A2A OAuth `Authorization` header?**
+
+A: A2A uses `Authorization: Bearer <oauth-token>` and JWT-SVID defaults to the same header (`tokenSource: bearer`). To avoid the conflict, set `tokenSource: customHeader` and choose a distinct header name (e.g. `x-spiffe-token`) for the JWT-SVID. The A2A client must then present the SVID in that header. Alternatively, use X.509-SVID (mTLS) for A2A workloads — it has no header conflict and is the recommended approach in environments with a SPIFFE runtime.
+
+---
+
+**Q: Can I combine SPIFFE/SVID Verification with other policies?**
+
+A: Yes. The typical chain is SPIFFE/SVID Verification at order 1 followed by an access-control policy (e.g. MCP Simplified ABAC or a Cedar policy) at order 2. The SPIFFE policy propagates the verified `spiffe://` ID as `claims.spiffe_id` (by default), which the access-control policy then uses to gate tool or resource access.
+
+---
+
+**Q: What does `observe` mode actually log?**
+
+A: In `observe` mode a violation (missing SVID, invalid signature, expired token, untrusted trust domain, etc.) is recorded in the Flex Gateway application log at `WARN` level with a structured message that includes the rejection reason. The request is then allowed through. This lets you validate the policy configuration against real traffic before switching to `enforce` mode.
+
+---
+
+**Q: Can I gate access to specific tools based on the `spiffe://` ID?**
+
+A: Yes — combine this policy (order 1) with MCP Simplified ABAC (order 2). Configure the ABAC policy to key on `claims.spiffe_id` (see [With MCP ABAC — per-workload tool access](#with-mcp-abac--per-workload-tool-access)). Each `spiffe://` ID can be granted a different set of tools.
+
+---
+
+**Q: Does the policy support JWT algorithm `none`?**
+
+A: No. The `none` algorithm is never accepted regardless of the `allowedAlgorithms` configuration. Only asymmetric signature algorithms (ECDSA and RSA families) are permitted, per the SPIFFE JWT-SVID specification.
+
+---
+
+### See Also
+
+| Resource | URL |
+|---|---|
+| SPIFFE specification (standards) | https://github.com/spiffe/spiffe/tree/main/standards |
+| SPIFFE JWT-SVID specification | https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md |
+| SPIFFE X.509-SVID specification | https://github.com/spiffe/spiffe/blob/main/standards/X509-SVID.md |
+| SPIRE (SPIFFE runtime) | https://spiffe.io/docs/latest/spire-about/ |
+| MuleSoft PDK overview | https://docs.mulesoft.com/pdk/latest/policies-pdk-overview |
+| Flex Gateway — custom policies | https://docs.mulesoft.com/gateway/latest/policies-custom-overview |
+| Flex Gateway — TLS (SSL-forwarding / mTLS) | https://docs.mulesoft.com/gateway/latest/flex-gateway-secure-api-with-mtls |
+| MCP Simplified ABAC policy | (see Exchange — `mcp-simplified-abac`) |
 
 ---
 
