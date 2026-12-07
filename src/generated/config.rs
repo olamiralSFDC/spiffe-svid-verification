@@ -25,6 +25,8 @@ pub struct Config {
     pub jwks_cache_ttl_seconds: Option<i64>,
     #[serde(alias = "jwksServeStaleOnError")]
     pub jwks_serve_stale_on_error: Option<bool>,
+    #[serde(alias = "bundleMaxStaleSecs")]
+    pub bundle_max_stale_secs: Option<i64>,
     #[serde(alias = "propagateAsClaim")]
     pub propagate_as_claim: Option<bool>,
     #[serde(alias = "propagateAsHeader")]

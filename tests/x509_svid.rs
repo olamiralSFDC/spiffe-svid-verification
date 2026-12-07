@@ -91,31 +91,19 @@ fn valid_svid_percent_encoded_allows() {
         })
         .collect();
     let resp = run(cfg_x509(), Some("SUCCESS"), Some(&encoded));
-    assert_eq!(
-        resp.status_code(),
-        ALLOWED,
-        "percent-encoded PEM must verify"
-    );
+    assert_eq!(resp.status_code(), ALLOWED, "percent-encoded PEM must verify");
 }
 
 #[test]
 fn verify_fail_is_rejected() {
     let resp = run(cfg_x509(), Some("FAILED"), Some(SVID_SPIFFE));
-    assert_eq!(
-        resp.status_code(),
-        DENIED,
-        "chain verify FAILED must be denied"
-    );
+    assert_eq!(resp.status_code(), DENIED, "chain verify FAILED must be denied");
 }
 
 #[test]
 fn missing_verify_header_is_rejected() {
     let resp = run(cfg_x509(), None, Some(SVID_SPIFFE));
-    assert_eq!(
-        resp.status_code(),
-        DENIED,
-        "no x-ssl-client-verify (no mTLS) -> deny"
-    );
+    assert_eq!(resp.status_code(), DENIED, "no x-ssl-client-verify (no mTLS) -> deny");
 }
 
 #[test]
@@ -127,31 +115,19 @@ fn missing_cert_is_rejected() {
 #[test]
 fn no_uri_san_is_rejected() {
     let resp = run(cfg_x509(), Some("SUCCESS"), Some(SVID_NO_URI_SAN));
-    assert_eq!(
-        resp.status_code(),
-        DENIED,
-        "cert without a URI SAN has no SPIFFE ID -> deny"
-    );
+    assert_eq!(resp.status_code(), DENIED, "cert without a URI SAN has no SPIFFE ID -> deny");
 }
 
 #[test]
 fn two_uri_sans_is_rejected() {
     let resp = run(cfg_x509(), Some("SUCCESS"), Some(SVID_TWO_URI_SAN));
-    assert_eq!(
-        resp.status_code(),
-        DENIED,
-        "SPIFFE requires exactly one URI SAN -> deny"
-    );
+    assert_eq!(resp.status_code(), DENIED, "SPIFFE requires exactly one URI SAN -> deny");
 }
 
 #[test]
 fn non_spiffe_uri_is_rejected() {
     let resp = run(cfg_x509(), Some("SUCCESS"), Some(SVID_NON_SPIFFE_URI));
-    assert_eq!(
-        resp.status_code(),
-        DENIED,
-        "a non-spiffe:// URI SAN is not a SPIFFE ID -> deny"
-    );
+    assert_eq!(resp.status_code(), DENIED, "a non-spiffe:// URI SAN is not a SPIFFE ID -> deny");
 }
 
 #[test]
@@ -159,11 +135,7 @@ fn trust_domain_allowlist_allows_listed() {
     let mut c = cfg_x509();
     c["trustDomainAllowlist"] = serde_json::json!(["bv.com.br"]);
     let resp = run(c, Some("SUCCESS"), Some(SVID_SPIFFE));
-    assert_eq!(
-        resp.status_code(),
-        ALLOWED,
-        "trust domain in allowlist -> allow"
-    );
+    assert_eq!(resp.status_code(), ALLOWED, "trust domain in allowlist -> allow");
 }
 
 #[test]
@@ -171,11 +143,7 @@ fn trust_domain_allowlist_denies_unlisted() {
     let mut c = cfg_x509();
     c["trustDomainAllowlist"] = serde_json::json!(["other.example"]);
     let resp = run(c, Some("SUCCESS"), Some(SVID_SPIFFE));
-    assert_eq!(
-        resp.status_code(),
-        DENIED,
-        "trust domain not in allowlist -> deny"
-    );
+    assert_eq!(resp.status_code(), DENIED, "trust domain not in allowlist -> deny");
 }
 
 #[test]
@@ -210,11 +178,7 @@ fn reject_status_code_out_of_range_clamps_to_401() {
     c["rejectStatusCode"] = serde_json::json!(200);
     // No cert presented → should be rejected; with the clamped status (401).
     let resp = run(c, None, None);
-    assert_eq!(
-        resp.status_code(),
-        401,
-        "out-of-range rejectStatusCode must clamp to 401"
-    );
+    assert_eq!(resp.status_code(), 401, "out-of-range rejectStatusCode must clamp to 401");
 }
 
 #[test]
@@ -224,9 +188,5 @@ fn reject_status_code_in_range_is_used() {
     c["rejectStatusCode"] = serde_json::json!(403);
     // No cert presented → rejected with the configured status.
     let resp = run(c, None, None);
-    assert_eq!(
-        resp.status_code(),
-        403,
-        "in-range rejectStatusCode must be used as-is"
-    );
+    assert_eq!(resp.status_code(), 403, "in-range rejectStatusCode must be used as-is");
 }

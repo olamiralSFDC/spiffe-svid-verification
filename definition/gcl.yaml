@@ -69,6 +69,13 @@ spec:
       description: >-
         If a bundle refetch fails but an expired copy is cached, use the stale keys instead of
         failing (availability over strict freshness). Logged as a warning. Default true.
+    bundleMaxStaleSecs:
+      type: integer
+      default: 86400
+      description: >-
+        Maximum number of seconds to serve a stale (expired) trust bundle when the endpoint is
+        unreachable. 0 = serve stale indefinitely (not recommended). Default: 86400 (24 hours).
+        Only effective when jwksServeStaleOnError is true.
     audience:
       type: string
       description: >-
