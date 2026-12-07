@@ -27,8 +27,20 @@ pub fn valid_spiffe_id(id: &str) -> bool {
     if authority.contains('@') || authority.contains(':') {
         return false;
     }
+    // Trust domain must be all-lowercase (SPIFFE spec §2).
+    if authority != authority.to_lowercase() {
+        return false;
+    }
     // Path must be non-root (at least one non-empty segment).
     if path.is_empty() || path.split('/').all(|seg| seg.is_empty()) {
+        return false;
+    }
+    // No empty path segments (would arise from double slashes like /a//b).
+    if path.split('/').any(|s| s.is_empty()) {
+        return false;
+    }
+    // No dot or dot-dot segments (directory traversal, not allowed in SVID paths).
+    if path.split('/').any(|s| s == "." || s == "..") {
         return false;
     }
     true
@@ -49,8 +61,8 @@ pub fn spiffe_trust_domain(id: &str) -> Option<String> {
 /// single URI SAN = the SPIFFE ID. Enforces the SPIFFE rule: exactly one URI SAN.
 pub fn spiffe_id_from_cert(cert: &str) -> std::result::Result<String, (&'static str, String)> {
     let der = decode_cert_to_der(cert).map_err(|e| ("cert_parse_failed", e))?;
-    let (_, parsed) = X509Certificate::from_der(&der)
-        .map_err(|e| ("cert_parse_failed", format!("{e:?}")))?;
+    let (_, parsed) =
+        X509Certificate::from_der(&der).map_err(|e| ("cert_parse_failed", format!("{e:?}")))?;
 
     // Collect URI SANs.
     let mut uris: Vec<String> = Vec::new();
@@ -64,9 +76,15 @@ pub fn spiffe_id_from_cert(cert: &str) -> std::result::Result<String, (&'static 
         }
     }
     match uris.len() {
-        0 => Err(("no_uri_san", "certificate has no URI SAN (no SPIFFE ID)".to_string())),
+        0 => Err((
+            "no_uri_san",
+            "certificate has no URI SAN (no SPIFFE ID)".to_string(),
+        )),
         1 => Ok(uris.remove(0)),
-        n => Err(("multiple_uri_sans", format!("certificate has {n} URI SANs; SPIFFE requires exactly one"))),
+        n => Err((
+            "multiple_uri_sans",
+            format!("certificate has {n} URI SANs; SPIFFE requires exactly one"),
+        )),
     }
 }
 
@@ -107,11 +125,15 @@ fn decode_cert_to_der(cert: &str) -> std::result::Result<Vec<u8>, String> {
             .collect::<Vec<_>>()
             .join("");
         let b64 = b64.replace(char::is_whitespace, "");
-        STANDARD.decode(b64).map_err(|e| format!("PEM base64 decode failed: {e}"))
+        STANDARD
+            .decode(b64)
+            .map_err(|e| format!("PEM base64 decode failed: {e}"))
     } else {
         // Assume raw base64 DER.
         let b64 = s.replace(char::is_whitespace, "");
-        STANDARD.decode(b64).map_err(|e| format!("DER base64 decode failed: {e}"))
+        STANDARD
+            .decode(b64)
+            .map_err(|e| format!("DER base64 decode failed: {e}"))
     }
 }
 
@@ -121,7 +143,9 @@ mod tests {
 
     #[test]
     fn valid_ids() {
-        assert!(valid_spiffe_id("spiffe://bv.com.br/ns/payments/sa/checkout"));
+        assert!(valid_spiffe_id(
+            "spiffe://bv.com.br/ns/payments/sa/checkout"
+        ));
         assert!(valid_spiffe_id("spiffe://partner.com/agent/fraud-ai"));
     }
 
@@ -133,6 +157,40 @@ mod tests {
         assert!(!valid_spiffe_id("spiffe://user@bv.com.br/x")); // userinfo
         assert!(!valid_spiffe_id("spiffe://bv.com.br:8443/x")); // port
         assert!(!valid_spiffe_id("")); // empty
+    }
+
+    #[test]
+    fn reject_uppercase_trust_domain() {
+        // Trust domain must be all-lowercase per SPIFFE spec §2.
+        assert!(!valid_spiffe_id("spiffe://Example.org/a"));
+        assert!(!valid_spiffe_id("spiffe://BV.COM.BR/ns/payments"));
+    }
+
+    #[test]
+    fn reject_empty_path_segment() {
+        // Double slash produces an empty segment — not a valid SVID path.
+        assert!(!valid_spiffe_id("spiffe://td/a//b"));
+        assert!(!valid_spiffe_id("spiffe://td//leading"));
+    }
+
+    #[test]
+    fn reject_dot_dot_segment() {
+        // .. traversal is forbidden in SVID paths.
+        assert!(!valid_spiffe_id("spiffe://td/.."));
+        assert!(!valid_spiffe_id("spiffe://td/ns/../svc"));
+    }
+
+    #[test]
+    fn reject_single_dot_segment() {
+        // . is forbidden in SVID paths.
+        assert!(!valid_spiffe_id("spiffe://td/./a"));
+        assert!(!valid_spiffe_id("spiffe://td/ns/./svc"));
+    }
+
+    #[test]
+    fn valid_fully_qualified_id() {
+        // Sanity-check: a well-formed ID with subdomain trust domain passes.
+        assert!(valid_spiffe_id("spiffe://td.example.com/ns/svc"));
     }
 
     #[test]
