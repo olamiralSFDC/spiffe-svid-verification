@@ -113,7 +113,8 @@ fn main() {
 
     // --- SPIFFE bundle (JWKS) fixtures: signing keys carry use = "jwt-svid" ---
     let bundle = json!({ "keys": [ ec_jwk(trusted_pub, "td-key-1", "jwt-svid") ] });
-    std::fs::write("tests/fixtures/bundle.json", serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
+    std::fs::write("tests/fixtures/bundle.json", serde_json::to_vec_pretty(&bundle).unwrap())
+        .unwrap();
 
     // rotated bundle: trusted key now under td-key-2
     let bundle_rotated = json!({ "keys": [ ec_jwk(trusted_pub, "td-key-2", "jwt-svid") ] });

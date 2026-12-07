@@ -65,11 +65,7 @@ impl Jwks {
     pub fn select<'a>(&'a self, token_kid: Option<&str>) -> Option<&'a Jwk> {
         let usable = |k: &&Jwk| k.use_.as_deref() != Some("enc");
         if let Some(kid) = token_kid {
-            if let Some(k) = self
-                .keys
-                .iter()
-                .filter(usable)
-                .find(|k| k.kid.as_deref() == Some(kid))
+            if let Some(k) = self.keys.iter().filter(usable).find(|k| k.kid.as_deref() == Some(kid))
             {
                 return Some(k);
             }
@@ -94,11 +90,7 @@ impl Jwks {
         let eligible = |k: &&Jwk| k.use_.as_deref() == Some(want_use);
         if let Some(kid) = token_kid {
             // Strict: must match BOTH kid AND use. No fallback when a kid is presented.
-            return self
-                .keys
-                .iter()
-                .filter(eligible)
-                .find(|k| k.kid.as_deref() == Some(kid));
+            return self.keys.iter().filter(eligible).find(|k| k.kid.as_deref() == Some(kid));
         }
         // No kid in token: fall back to the single eligible key (unambiguous).
         let mut it = self.keys.iter().filter(eligible);
@@ -120,9 +112,7 @@ pub fn jwk_to_pem(jwk: &Jwk) -> Result<String, String> {
 }
 
 fn b64url(field: &str, v: &Option<String>) -> Result<Vec<u8>, String> {
-    let s = v
-        .as_deref()
-        .ok_or_else(|| format!("JWK missing '{field}'"))?;
+    let s = v.as_deref().ok_or_else(|| format!("JWK missing '{field}'"))?;
     URL_SAFE_NO_PAD
         .decode(s.trim_end_matches('='))
         .map_err(|e| format!("JWK '{field}' is not valid base64url: {e}"))
@@ -140,8 +130,7 @@ fn rsa_jwk_to_pem(jwk: &Jwk) -> Result<String, String> {
     if key.size() < 256 {
         return Err("RSA key too small (< 2048-bit)".to_string());
     }
-    key.to_public_key_pem(LineEnding::LF)
-        .map_err(|e| format!("RSA SPKI PEM encode failed: {e}"))
+    key.to_public_key_pem(LineEnding::LF).map_err(|e| format!("RSA SPKI PEM encode failed: {e}"))
 }
 
 fn ec_jwk_to_pem(jwk: &Jwk) -> Result<String, String> {
@@ -173,9 +162,7 @@ fn ec_jwk_to_pem(jwk: &Jwk) -> Result<String, String> {
             pk.to_public_key_pem(LineEnding::LF)
                 .map_err(|e| format!("P-384 SPKI PEM encode failed: {e}"))
         }
-        other => Err(format!(
-            "unsupported EC curve '{other}' (only P-256, P-384)"
-        )),
+        other => Err(format!("unsupported EC curve '{other}' (only P-256, P-384)")),
     }
 }
 
@@ -246,21 +233,14 @@ mod tests {
         let token = sign_es256("acme-publisher", "pub-key-1");
         let validator =
             SignatureValidator::new(SigningAlgorithm::Es, SigningKeyLength::Len256, pem).unwrap();
-        assert!(
-            validator.validate(token).is_ok(),
-            "JWK-derived PEM must verify a real JWS"
-        );
+        assert!(validator.validate(token).is_ok(), "JWK-derived PEM must verify a real JWS");
     }
 
     #[test]
     fn ec_jwk_matches_original_pem() {
         // Converting the key's JWK should reproduce the same SPKI PEM as the original file.
         let pem = jwk_to_pem(&ec_jwk_from_pub()).unwrap();
-        assert_eq!(
-            pem.trim(),
-            EC_PUB.trim(),
-            "round-tripped PEM must equal the original"
-        );
+        assert_eq!(pem.trim(), EC_PUB.trim(), "round-tripped PEM must equal the original");
     }
 
     // ---- RSA: derive the JWK (n,e) from a real 2048-bit public key, convert, round-trip ----
@@ -290,11 +270,7 @@ mod tests {
         // Must re-parse as RSA (same decoder pdk-jwt-lib uses) and equal the original key.
         use rsa::pkcs8::DecodePublicKey;
         rsa::RsaPublicKey::from_public_key_pem(&pem).expect("PEM must re-parse as RSA");
-        assert_eq!(
-            pem.trim(),
-            RSA_PUB.trim(),
-            "round-tripped RSA PEM must equal the original"
-        );
+        assert_eq!(pem.trim(), RSA_PUB.trim(), "round-tripped RSA PEM must equal the original");
     }
 
     #[test]
@@ -428,9 +404,7 @@ mod tests {
     #[test]
     fn select_for_use_matches_kid_and_use() {
         // Bundle has one key with use="jwt-svid" and kid="a", token has kid="a" → selects it.
-        let jwks = Jwks {
-            keys: vec![make_jwk("a", Some("jwt-svid"))],
-        };
+        let jwks = Jwks { keys: vec![make_jwk("a", Some("jwt-svid"))] };
         let found = jwks.select_for_use(Some("a"), "jwt-svid");
         assert!(found.is_some(), "should find key a with use=jwt-svid");
         assert_eq!(found.unwrap().kid.as_deref(), Some("a"));
@@ -439,9 +413,7 @@ mod tests {
     #[test]
     fn select_for_use_rejects_key_with_no_use() {
         // Bundle has one key with no use and kid="a", token has kid="a" → None (strict use).
-        let jwks = Jwks {
-            keys: vec![make_jwk("a", None)],
-        };
+        let jwks = Jwks { keys: vec![make_jwk("a", None)] };
         assert!(
             jwks.select_for_use(Some("a"), "jwt-svid").is_none(),
             "key with no use field must not be selected"
@@ -451,9 +423,7 @@ mod tests {
     #[test]
     fn select_for_use_rejects_key_with_wrong_use() {
         // Bundle has one key with use="x509-svid" and kid="a", token asks for jwt-svid → None.
-        let jwks = Jwks {
-            keys: vec![make_jwk("a", Some("x509-svid"))],
-        };
+        let jwks = Jwks { keys: vec![make_jwk("a", Some("x509-svid"))] };
         assert!(
             jwks.select_for_use(Some("a"), "jwt-svid").is_none(),
             "key with use=x509-svid must not be selected for jwt-svid"
@@ -463,9 +433,7 @@ mod tests {
     #[test]
     fn select_for_use_no_kid_token_falls_back_to_single_eligible() {
         // Bundle has one key with use="jwt-svid" and kid="a", token has no kid → selects it.
-        let jwks = Jwks {
-            keys: vec![make_jwk("a", Some("jwt-svid"))],
-        };
+        let jwks = Jwks { keys: vec![make_jwk("a", Some("jwt-svid"))] };
         let found = jwks.select_for_use(None, "jwt-svid");
         assert!(found.is_some(), "single eligible key must be selected");
         assert_eq!(found.unwrap().kid.as_deref(), Some("a"));

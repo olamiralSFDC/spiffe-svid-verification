@@ -76,10 +76,7 @@ pub fn spiffe_id_from_cert(cert: &str) -> std::result::Result<String, (&'static 
         }
     }
     match uris.len() {
-        0 => Err((
-            "no_uri_san",
-            "certificate has no URI SAN (no SPIFFE ID)".to_string(),
-        )),
+        0 => Err(("no_uri_san", "certificate has no URI SAN (no SPIFFE ID)".to_string())),
         1 => Ok(uris.remove(0)),
         n => Err((
             "multiple_uri_sans",
@@ -125,15 +122,11 @@ fn decode_cert_to_der(cert: &str) -> std::result::Result<Vec<u8>, String> {
             .collect::<Vec<_>>()
             .join("");
         let b64 = b64.replace(char::is_whitespace, "");
-        STANDARD
-            .decode(b64)
-            .map_err(|e| format!("PEM base64 decode failed: {e}"))
+        STANDARD.decode(b64).map_err(|e| format!("PEM base64 decode failed: {e}"))
     } else {
         // Assume raw base64 DER.
         let b64 = s.replace(char::is_whitespace, "");
-        STANDARD
-            .decode(b64)
-            .map_err(|e| format!("DER base64 decode failed: {e}"))
+        STANDARD.decode(b64).map_err(|e| format!("DER base64 decode failed: {e}"))
     }
 }
 
@@ -143,9 +136,7 @@ mod tests {
 
     #[test]
     fn valid_ids() {
-        assert!(valid_spiffe_id(
-            "spiffe://bv.com.br/ns/payments/sa/checkout"
-        ));
+        assert!(valid_spiffe_id("spiffe://bv.com.br/ns/payments/sa/checkout"));
         assert!(valid_spiffe_id("spiffe://partner.com/agent/fraud-ai"));
     }
 

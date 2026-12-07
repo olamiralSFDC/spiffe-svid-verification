@@ -104,11 +104,7 @@ impl Settings {
         let token_source = match c.token_source.as_deref().unwrap_or("bearer") {
             "bearer" => TokenSource::Bearer,
             "customHeader" => TokenSource::CustomHeader,
-            other => {
-                return Err(anyhow!(
-                    "invalid tokenSource '{other}' (bearer|customHeader)"
-                ))
-            }
+            other => return Err(anyhow!("invalid tokenSource '{other}' (bearer|customHeader)")),
         };
         let enforce = match c.enforcement.as_deref().unwrap_or("enforce") {
             "enforce" => true,
@@ -126,9 +122,7 @@ impl Settings {
         let needs_jwt = matches!(svid_type, SvidType::Jwt | SvidType::Both);
         if needs_jwt {
             if c.bundle_jwks_url.is_none() {
-                return Err(anyhow!(
-                    "bundleJwksUrl is required when svidType includes jwt"
-                ));
+                return Err(anyhow!("bundleJwksUrl is required when svidType includes jwt"));
             }
             if c.audience.as_deref().unwrap_or("").is_empty() {
                 return Err(anyhow!("audience is required when svidType includes jwt"));
@@ -142,17 +136,12 @@ impl Settings {
                 .clone()
                 .unwrap_or_else(|| "Authorization".to_string()),
             allowed_algorithms: c.allowed_algorithms.clone().unwrap_or_else(|| {
-                vec![
-                    "ES256".into(),
-                    "ES384".into(),
-                    "RS256".into(),
-                    "RS384".into(),
-                    "RS512".into(),
-                ]
+                vec!["ES256".into(), "ES384".into(), "RS256".into(), "RS384".into(), "RS512".into()]
             }),
             bundle: c.bundle_jwks_url.clone(),
             jwks_ttl_secs: c.jwks_cache_ttl_seconds.unwrap_or(300),
             jwks_serve_stale: c.jwks_serve_stale_on_error.unwrap_or(true),
+            bundle_max_stale_secs: c.bundle_max_stale_secs.unwrap_or(86400),
             audience: c.audience.clone(),
             trust_domain_allowlist: c.trust_domain_allowlist.clone().unwrap_or_default(),
             enforce,
@@ -168,15 +157,9 @@ impl Settings {
                 }
             },
             propagate_as_claim,
-            claim_name: c
-                .claim_name
-                .clone()
-                .unwrap_or_else(|| "spiffe_id".to_string()),
+            claim_name: c.claim_name.clone().unwrap_or_else(|| "spiffe_id".to_string()),
             propagate_as_header,
-            header_name: c
-                .header_name
-                .clone()
-                .unwrap_or_else(|| "x-spiffe-id".to_string()),
+            header_name: c.header_name.clone().unwrap_or_else(|| "x-spiffe-id".to_string()),
             audit_response_hook: c.audit_response_hook.unwrap_or(false),
             audit_response_header: c
                 .audit_response_header
@@ -202,10 +185,7 @@ struct JoseHeader {
 }
 
 fn parse_jose_header(token: &str) -> std::result::Result<JoseHeader, (&'static str, String)> {
-    let seg = token
-        .split('.')
-        .next()
-        .ok_or(("malformed_token", "not a JWS".to_string()))?;
+    let seg = token.split('.').next().ok_or(("malformed_token", "not a JWS".to_string()))?;
     let bytes = b64url_decode(seg).map_err(|e| ("malformed_token", e))?;
     let v: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| ("malformed_token", e.to_string()))?;
@@ -311,7 +291,8 @@ async fn verify_jwt_svid(
 }
 
 /// Resolve a verifying key (PEM) from the SPIFFE trust bundle JWKS: cache-first; refetch on
-/// miss/stale; optional serve-stale; select by kid; filter to use=jwt-svid; convert JWK->PEM.
+/// miss/stale; optional serve-stale (with max staleness cutoff); select by kid; filter to
+/// use=jwt-svid; convert JWK->PEM.
 async fn resolve_bundle_pem(
     service: &Service,
     kid: Option<&str>,
@@ -323,13 +304,15 @@ async fn resolve_bundle_pem(
     let cache_key = service.uri().to_string();
     let raw = cache.get(&cache_key);
     let decoded = raw.as_deref().and_then(decode_entry);
-    let fresh = decoded.as_ref().and_then(|(exp, body)| {
-        if now < *exp {
-            Some(body.to_vec())
-        } else {
-            None
-        }
-    });
+    let fresh = decoded.as_ref().and_then(
+        |(exp, _stored_at, body)| {
+            if now < *exp {
+                Some(body.to_vec())
+            } else {
+                None
+            }
+        },
+    );
 
     let body: Vec<u8> = if let Some(ref body) = fresh {
         body.clone()
@@ -337,7 +320,19 @@ async fn resolve_bundle_pem(
         match fetch_jwks(service, http, JWKS_TIMEOUT_MS).await {
             Ok(bytes) => bytes,
             Err(e) => match decoded {
-                Some((_, stale)) if s.jwks_serve_stale => {
+                Some((_, stored_at, ref stale)) if s.jwks_serve_stale => {
+                    // Fail-closed when the stale entry exceeds the maximum staleness limit.
+                    if stale_exceeds_limit(now, stored_at, s.bundle_max_stale_secs) {
+                        let age = now.saturating_sub(stored_at);
+                        return Err((
+                            "bundle_fetch_failed",
+                            format!(
+                                "bundle refetch failed and stale entry exceeds max staleness \
+                                 ({age}s > {}s): {e}",
+                                s.bundle_max_stale_secs
+                            ),
+                        ));
+                    }
                     logger::warn!(
                         "SPIFFE bundle refetch failed for '{cache_key}'; serving STALE: {e}"
                     );
@@ -353,16 +348,16 @@ async fn resolve_bundle_pem(
     // saved, so a subsequent request gets a fresh fetch rather than a poisoned entry.
     let jwks = Jwks::parse(&body).map_err(|e| ("bundle_parse_failed", e))?;
     // Write-through: persist the validated body only after a successful parse.
+    // The stored_at timestamp is preserved from the existing entry (if stale) so that
+    // staleness age is measured from the original fetch, not from the last access.
     if fresh.is_none() {
-        let _ = cache.save(&cache_key, encode_entry(now + s.jwks_ttl_secs, &body));
+        let stored_at = decoded.as_ref().map(|(_, sa, _)| *sa).unwrap_or(now);
+        let _ = cache.save(&cache_key, encode_entry(now + s.jwks_ttl_secs, stored_at, &body));
     }
     // SPIFFE: only keys with use="jwt-svid" validate a JWT-SVID.
-    let key = jwks.select_for_use(kid, "jwt-svid").ok_or_else(|| {
-        (
-            "bundle_no_matching_key",
-            format!("no jwt-svid JWK for kid={kid:?}"),
-        )
-    })?;
+    let key = jwks
+        .select_for_use(kid, "jwt-svid")
+        .ok_or_else(|| ("bundle_no_matching_key", format!("no jwt-svid JWK for kid={kid:?}")))?;
     jwk::jwk_to_pem(key).map_err(|e| ("jwk_convert_failed", e))
 }
 
@@ -385,20 +380,51 @@ async fn fetch_jwks(
     Ok(resp.body().to_vec())
 }
 
-// Cache entry envelope: 8-byte big-endian expiry (unix secs) + raw JWKS bytes.
-fn encode_entry(exp: i64, body: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(8 + body.len());
+// Cache entry envelope (v2): 16-byte header + raw JWKS bytes.
+//   bytes  0.. 8  big-endian i64  expiry unix timestamp (secs)
+//   bytes  8..16  big-endian i64  stored_at unix timestamp (when this entry was first written)
+//   bytes 16..    raw JWKS JSON
+//
+// Legacy v1 entries (8-byte header only) are detected by checking whether bytes[8] starts the
+// JWKS JSON ('{' = 0x7B). Those entries are decoded with stored_at = expiry − default_ttl, which
+// is a conservative approximation; they will not trigger the max-staleness check while they are
+// still within the normal TTL window.
+fn encode_entry(exp: i64, stored_at: i64, body: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(16 + body.len());
     v.extend_from_slice(&exp.to_be_bytes());
+    v.extend_from_slice(&stored_at.to_be_bytes());
     v.extend_from_slice(body);
     v
 }
-fn decode_entry(raw: &[u8]) -> Option<(i64, Vec<u8>)> {
+fn decode_entry(raw: &[u8]) -> Option<(i64, i64, Vec<u8>)> {
     if raw.len() < 8 {
         return None;
     }
     let mut e = [0u8; 8];
     e.copy_from_slice(&raw[..8]);
-    Some((i64::from_be_bytes(e), raw[8..].to_vec()))
+    let exp = i64::from_be_bytes(e);
+    // Detect v1 (8-byte header): the byte at offset 8 is '{' (start of JWKS JSON).
+    if raw.len() >= 9 && raw[8] == b'{' {
+        // Legacy entry: stored_at unknown; use exp - 300 (default TTL) as a conservative estimate.
+        let stored_at = exp.saturating_sub(300);
+        return Some((exp, stored_at, raw[8..].to_vec()));
+    }
+    if raw.len() < 16 {
+        return None;
+    }
+    let mut s = [0u8; 8];
+    s.copy_from_slice(&raw[8..16]);
+    let stored_at = i64::from_be_bytes(s);
+    Some((exp, stored_at, raw[16..].to_vec()))
+}
+
+/// Returns true if the stale entry is too old to serve (age > max_stale_secs).
+/// When max_stale_secs == 0 the check is disabled (serve stale indefinitely).
+fn stale_exceeds_limit(now: i64, stored_at: i64, max_stale_secs: i64) -> bool {
+    if max_stale_secs == 0 {
+        return false;
+    }
+    now.saturating_sub(stored_at) > max_stale_secs
 }
 
 // ---------- X.509-SVID ----------
@@ -436,10 +462,7 @@ fn verify_x509_svid(verify_hdr: Option<String>, cert_hdr: Option<String>, s: &Se
 
 fn finalize_spiffe_id(id: String, s: &Settings) -> Verdict {
     if !valid_spiffe_id(&id) {
-        return Verdict::Rejected(
-            "invalid_spiffe_id",
-            format!("'{id}' is not a valid SPIFFE ID"),
-        );
+        return Verdict::Rejected("invalid_spiffe_id", format!("'{id}' is not a valid SPIFFE ID"));
     }
     if !s.trust_domain_allowlist.is_empty() {
         let td = spiffe_trust_domain(&id).unwrap_or_default();
@@ -490,10 +513,8 @@ fn auth_with_spiffe(
 
     let props = serde_json::json!({ "claims": serde_json::Value::Object(claims) });
 
-    let principal = existing
-        .as_ref()
-        .and_then(|d| d.principal.clone())
-        .or_else(|| Some(id.to_string()));
+    let principal =
+        existing.as_ref().and_then(|d| d.principal.clone()).or_else(|| Some(id.to_string()));
     let client_id = existing.as_ref().and_then(|d| d.client_id.clone());
     let client_name = existing.as_ref().and_then(|d| d.client_name.clone());
 
@@ -531,10 +552,7 @@ async fn request_filter(
     }
 
     let verdict = verdict.unwrap_or_else(|| {
-        Verdict::Rejected(
-            "no_svid",
-            "no SVID presented (no token, no client cert)".to_string(),
-        )
+        Verdict::Rejected("no_svid", "no SVID presented (no token, no client cert)".to_string())
     });
 
     match verdict {
@@ -573,9 +591,7 @@ fn extract_jwt(h: &dyn Fn(&str) -> Option<String>, s: &Settings) -> Option<Strin
     match s.token_source {
         TokenSource::Bearer => {
             let v = h("authorization")?;
-            let t = v
-                .strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))?;
+            let t = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))?;
             Some(t.trim().to_string())
         }
         TokenSource::CustomHeader => {
@@ -675,17 +691,82 @@ mod tests {
     // ---- cache entry encode/decode round-trip ----
 
     #[test]
-    fn cache_entry_round_trips() {
-        let exp = 1_800_000_123i64;
-        let body = b"{\"keys\":[]}";
-        let enc = encode_entry(exp, body);
-        let (got_exp, got_body) = decode_entry(&enc).expect("decode must succeed");
+    fn encode_decode_v2_round_trip() {
+        let exp = 1_700_000_000i64;
+        let stored_at = 1_699_999_700i64;
+        let body = br#"{"keys":[]}"#;
+        let encoded = encode_entry(exp, stored_at, body);
+        let (got_exp, got_stored_at, got_body) =
+            decode_entry(&encoded).expect("v2 decode must succeed");
         assert_eq!(got_exp, exp);
+        assert_eq!(got_stored_at, stored_at);
         assert_eq!(got_body, body);
-        assert!(
-            decode_entry(&[0u8; 4]).is_none(),
-            "too-short entry must be rejected"
-        );
+    }
+
+    #[test]
+    fn decode_v1_legacy_entry() {
+        // A v1 entry: 8-byte expiry + raw JSON (starts with '{').
+        let exp = 1_700_000_000i64;
+        let body = br#"{"keys":[]}"#;
+        let mut v1: Vec<u8> = Vec::with_capacity(8 + body.len());
+        v1.extend_from_slice(&exp.to_be_bytes());
+        v1.extend_from_slice(body);
+
+        let (got_exp, got_stored_at, got_body) = decode_entry(&v1).expect("v1 decode must succeed");
+        assert_eq!(got_exp, exp);
+        // stored_at is approximated as exp - 300 for legacy entries.
+        assert_eq!(got_stored_at, exp - 300);
+        assert_eq!(got_body, body);
+    }
+
+    #[test]
+    fn decode_entry_too_short_returns_none() {
+        assert!(decode_entry(b"short").is_none());
+        // Exactly 8 bytes of expiry but no v1 '{' marker and no v2 stored_at → None.
+        assert!(decode_entry(&1i64.to_be_bytes()).is_none());
+    }
+
+    // ---- stale_exceeds_limit ----
+
+    #[test]
+    fn stale_within_limit_is_allowed() {
+        let stored_at = 1_000i64;
+        let now = stored_at + 3600; // 1 hour of staleness
+        let max = 86400i64; // 24-hour limit
+        assert!(!stale_exceeds_limit(now, stored_at, max));
+    }
+
+    #[test]
+    fn stale_beyond_limit_is_denied() {
+        let stored_at = 1_000i64;
+        let now = stored_at + 90_000; // 25 hours of staleness
+        let max = 86400i64; // 24-hour limit
+        assert!(stale_exceeds_limit(now, stored_at, max));
+    }
+
+    #[test]
+    fn stale_exactly_at_limit_is_allowed() {
+        // age == max_stale_secs: NOT strictly greater, so still within limit.
+        let stored_at = 0i64;
+        let now = 86400i64;
+        let max = 86400i64;
+        assert!(!stale_exceeds_limit(now, stored_at, max));
+    }
+
+    #[test]
+    fn stale_one_second_over_limit_is_denied() {
+        let stored_at = 0i64;
+        let now = 86401i64;
+        let max = 86400i64;
+        assert!(stale_exceeds_limit(now, stored_at, max));
+    }
+
+    #[test]
+    fn zero_max_stale_means_unlimited() {
+        // max_stale_secs == 0 disables the check: even a very old entry is allowed.
+        let stored_at = 0i64;
+        let now = 999_999_999i64;
+        assert!(!stale_exceeds_limit(now, stored_at, 0));
     }
 
     // ---- parse-before-cache: stale good bundle survives a bad refetch ----
@@ -709,32 +790,25 @@ mod tests {
         // --- seed: write a valid JWKS entry that is already expired (stale) ---
         let valid_jwks = b"{\"keys\":[]}";
         let past_exp = 1_000i64; // well in the past
-        cache
-            .save(cache_key, encode_entry(past_exp, valid_jwks))
-            .unwrap();
+        let past_stored_at = 700i64; // stored 300s before expiry (default TTL)
+        cache.save(cache_key, encode_entry(past_exp, past_stored_at, valid_jwks)).unwrap();
 
         // Confirm the good entry can be decoded before the bad refetch.
         let raw_before = cache.get(cache_key).expect("entry must exist");
-        let (exp_before, body_before) = decode_entry(&raw_before).expect("must decode");
+        let (exp_before, _stored_at_before, body_before) =
+            decode_entry(&raw_before).expect("must decode");
         assert_eq!(exp_before, past_exp);
-        assert!(
-            Jwks::parse(&body_before).is_ok(),
-            "original cached body must be valid JWKS"
-        );
+        assert!(Jwks::parse(&body_before).is_ok(), "original cached body must be valid JWKS");
 
         // --- simulate a bad refetch (200 OK, HTML / truncated JSON) ---
         let malformed = b"<html>Service Unavailable</html>";
-        assert!(
-            Jwks::parse(malformed).is_err(),
-            "malformed body must fail parse"
-        );
+        assert!(Jwks::parse(malformed).is_err(), "malformed body must fail parse");
 
         // Because parse fails, the bad body is NOT written to cache (the fix).
         // We verify this by checking the cache still holds the original entry.
-        let raw_after = cache
-            .get(cache_key)
-            .expect("entry must still exist after bad refetch");
-        let (exp_after, body_after) = decode_entry(&raw_after).expect("must still decode");
+        let raw_after = cache.get(cache_key).expect("entry must still exist after bad refetch");
+        let (exp_after, _stored_at_after, body_after) =
+            decode_entry(&raw_after).expect("must still decode");
 
         assert_eq!(
             exp_after, past_exp,
@@ -744,9 +818,6 @@ mod tests {
             body_after, valid_jwks,
             "cache body must still be the original valid JWKS, not the malformed response"
         );
-        assert!(
-            Jwks::parse(&body_after).is_ok(),
-            "re-parsed cache body must still be valid JWKS"
-        );
+        assert!(Jwks::parse(&body_after).is_ok(), "re-parsed cache body must still be valid JWKS");
     }
 }

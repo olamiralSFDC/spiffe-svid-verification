@@ -65,11 +65,8 @@ fn policy_config() -> PolicyConfig {
 /// Flex + a single mock backend serving the bundle at BUNDLE_PATH (with `bundle_body`) and the
 /// upstream MCP response at /mcp.
 async fn harness(bundle_body: &'static str) -> anyhow::Result<(TestComposite, String)> {
-    let backend_config = HttpMockConfig::builder()
-        .port(80)
-        .version("latest")
-        .hostname("backend")
-        .build();
+    let backend_config =
+        HttpMockConfig::builder().port(80).version("latest").hostname("backend").build();
 
     let api_config = ApiConfig::builder()
         .name("mcpApiSvid")
@@ -99,9 +96,7 @@ async fn harness(bundle_body: &'static str) -> anyhow::Result<(TestComposite, St
     let mock = MockServer::connect_async(backend.socket()).await;
     mock.mock_async(|when, then| {
         when.path(BUNDLE_PATH);
-        then.status(200)
-            .header("content-type", "application/json")
-            .body(bundle_body);
+        then.status(200).header("content-type", "application/json").body(bundle_body);
     })
     .await;
     mock.mock_async(|when, then| {
@@ -167,11 +162,7 @@ async fn jwt_svid_wrong_audience_rejected() -> anyhow::Result<()> {
 #[pdk_test]
 async fn jwt_svid_non_spiffe_subject_rejected() -> anyhow::Result<()> {
     let (_c, url) = harness(BUNDLE).await?;
-    assert_eq!(
-        call_with_svid(&url, SVID_NON_SPIFFE_SUB).await?,
-        401,
-        "non-spiffe sub -> deny"
-    );
+    assert_eq!(call_with_svid(&url, SVID_NON_SPIFFE_SUB).await?, 401, "non-spiffe sub -> deny");
     Ok(())
 }
 
