@@ -97,6 +97,11 @@ cargo +1.97.0 test --test x509_svid    # X.509-SVID in-process pdk-unit tests (1
 make test                              # JWT-SVID integration tests in a real Flex gateway (Docker, 8)
 ```
 
+> **Integration test entry point: `make test`.** The JWT-SVID integration tests (`tests/jwt_svid.rs`) require
+> pre-generated test keys and fixtures — `make test` calls `gen-test-keys.sh` automatically before running
+> them. Do **not** run `cargo test --test jwt_svid` directly without first running `./gen-test-keys.sh` and
+> `cargo run --example mint_fixtures`; the fixtures will be absent and all integration tests will fail.
+
 > **First run must create test material.** The signing **private** keys and the X.509 fixture signing key are
 > test-only and are **not shipped**. `make gen-keys` creates disposable keys (`tests/keys/*.pem`,
 > `tests/fixtures/svid-key.pem`), regenerates the X.509 cert fixtures, and re-mints the JWT-SVID / bundle
