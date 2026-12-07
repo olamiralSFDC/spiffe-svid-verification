@@ -178,6 +178,23 @@ arrives as `%2F %2B %3D`. The first decoder only reversed whitespace escapes →
 | `gen-test-keys.sh`, `gen-x509-fixtures.sh` | Regenerate throwaway keys + X.509 cert fixtures. |
 | `rust-toolchain.toml` | Pins Rust 1.97.0 (see gotcha #1). |
 
+## Release
+
+To submit this policy to Anypoint Exchange (P4A), tag a release and pin the `source_ref` in the submission to that tag — do **not** leave it pointing at `main`, which is a moving target.
+
+```bash
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+Then in your P4A / `anypoint-pdk-plugin` submission, set:
+
+```yaml
+source_ref: v1.0.1   # pin to the tag, not main
+```
+
+The tag is immutable: reviewers and future builds will always build exactly this source tree.
+
 ## Official docs
 - PDK — https://docs.mulesoft.com/pdk/latest/policies-pdk-overview
 - Custom policies on Omni Gateway — https://docs.mulesoft.com/gateway/latest/policies-custom-overview
