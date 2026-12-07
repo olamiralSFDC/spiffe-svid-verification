@@ -148,6 +148,10 @@ arrives as `%2F %2B %3D`. The first decoder only reversed whitespace escapes →
 5. **X.509-SVID requires SSL-forwarding** on the gateway (mTLS + forwarded client-cert headers). The policy
    consumes `x-ssl-client-verify` + `x-ssl-client-cert`; it does not terminate TLS itself.
 
+> ⚠️ **Security requirement:** the gateway MUST strip client-supplied `x-ssl-client-cert` and
+> `x-ssl-client-verify` headers and only set them after mTLS certificate verification. Without
+> this, a caller could forge their SPIFFE identity by sending these headers directly.
+
 ## Security notes
 - **Fail-closed by default** (invalid config → won't load; missing/bad SVID → reject in enforce mode).
 - **Demo keys only.** `tests/keys/*private*.pem` and `tests/fixtures/svid-key.pem` are throwaway and gitignored.

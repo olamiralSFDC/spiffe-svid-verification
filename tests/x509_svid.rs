@@ -63,6 +63,14 @@ fn run(config: serde_json::Value, verify: Option<&str>, cert: Option<&str>) -> U
 #[test]
 fn valid_svid_allows() {
     // Valid X.509-SVID (verify=SUCCESS, single spiffe:// URI SAN) → verified → request passes.
+    //
+    // NOTE on why this test passes with a self-signed cert: the policy does NOT perform chain
+    // validation itself. It trusts the x-ssl-client-verify: SUCCESS header, which in production is
+    // set exclusively by the gateway's TLS terminator after a successful mTLS handshake. Here the
+    // test framework simulates that header directly — the same value a correctly configured gateway
+    // would set — which is why the self-signed fixture cert verifies. The security property (that
+    // only the TLS terminator can assert SUCCESS) depends entirely on the gateway being configured
+    // to strip any client-supplied x-ssl-* headers before the policy runs. See DOCUMENTATION.md.
     let resp = run(cfg_x509(), Some("SUCCESS"), Some(SVID_SPIFFE));
     assert_eq!(resp.status_code(), ALLOWED, "valid X.509-SVID should pass");
 }
@@ -83,19 +91,31 @@ fn valid_svid_percent_encoded_allows() {
         })
         .collect();
     let resp = run(cfg_x509(), Some("SUCCESS"), Some(&encoded));
-    assert_eq!(resp.status_code(), ALLOWED, "percent-encoded PEM must verify");
+    assert_eq!(
+        resp.status_code(),
+        ALLOWED,
+        "percent-encoded PEM must verify"
+    );
 }
 
 #[test]
 fn verify_fail_is_rejected() {
     let resp = run(cfg_x509(), Some("FAILED"), Some(SVID_SPIFFE));
-    assert_eq!(resp.status_code(), DENIED, "chain verify FAILED must be denied");
+    assert_eq!(
+        resp.status_code(),
+        DENIED,
+        "chain verify FAILED must be denied"
+    );
 }
 
 #[test]
 fn missing_verify_header_is_rejected() {
     let resp = run(cfg_x509(), None, Some(SVID_SPIFFE));
-    assert_eq!(resp.status_code(), DENIED, "no x-ssl-client-verify (no mTLS) -> deny");
+    assert_eq!(
+        resp.status_code(),
+        DENIED,
+        "no x-ssl-client-verify (no mTLS) -> deny"
+    );
 }
 
 #[test]
@@ -107,19 +127,31 @@ fn missing_cert_is_rejected() {
 #[test]
 fn no_uri_san_is_rejected() {
     let resp = run(cfg_x509(), Some("SUCCESS"), Some(SVID_NO_URI_SAN));
-    assert_eq!(resp.status_code(), DENIED, "cert without a URI SAN has no SPIFFE ID -> deny");
+    assert_eq!(
+        resp.status_code(),
+        DENIED,
+        "cert without a URI SAN has no SPIFFE ID -> deny"
+    );
 }
 
 #[test]
 fn two_uri_sans_is_rejected() {
     let resp = run(cfg_x509(), Some("SUCCESS"), Some(SVID_TWO_URI_SAN));
-    assert_eq!(resp.status_code(), DENIED, "SPIFFE requires exactly one URI SAN -> deny");
+    assert_eq!(
+        resp.status_code(),
+        DENIED,
+        "SPIFFE requires exactly one URI SAN -> deny"
+    );
 }
 
 #[test]
 fn non_spiffe_uri_is_rejected() {
     let resp = run(cfg_x509(), Some("SUCCESS"), Some(SVID_NON_SPIFFE_URI));
-    assert_eq!(resp.status_code(), DENIED, "a non-spiffe:// URI SAN is not a SPIFFE ID -> deny");
+    assert_eq!(
+        resp.status_code(),
+        DENIED,
+        "a non-spiffe:// URI SAN is not a SPIFFE ID -> deny"
+    );
 }
 
 #[test]
@@ -127,7 +159,11 @@ fn trust_domain_allowlist_allows_listed() {
     let mut c = cfg_x509();
     c["trustDomainAllowlist"] = serde_json::json!(["bv.com.br"]);
     let resp = run(c, Some("SUCCESS"), Some(SVID_SPIFFE));
-    assert_eq!(resp.status_code(), ALLOWED, "trust domain in allowlist -> allow");
+    assert_eq!(
+        resp.status_code(),
+        ALLOWED,
+        "trust domain in allowlist -> allow"
+    );
 }
 
 #[test]
@@ -135,7 +171,11 @@ fn trust_domain_allowlist_denies_unlisted() {
     let mut c = cfg_x509();
     c["trustDomainAllowlist"] = serde_json::json!(["other.example"]);
     let resp = run(c, Some("SUCCESS"), Some(SVID_SPIFFE));
-    assert_eq!(resp.status_code(), DENIED, "trust domain not in allowlist -> deny");
+    assert_eq!(
+        resp.status_code(),
+        DENIED,
+        "trust domain not in allowlist -> deny"
+    );
 }
 
 #[test]
