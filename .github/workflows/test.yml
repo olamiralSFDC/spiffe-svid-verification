@@ -32,6 +32,9 @@ jobs:
       - name: Local-build group id (the committed placeholder is rejected by the CLI)
         run: sed -i 's/<YOUR_ANYPOINT_ORG_ID>/3f2b8c1e-5d4a-4e7b-9a60-1c2d3e4f5a6b/' Cargo.toml
 
+      - name: Let the flexctl container write tests/config/registration.yaml
+        run: mkdir -p tests/config && chmod 777 tests/config
+
       - name: Format + clippy
         run: |
           cargo fmt --check
