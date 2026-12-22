@@ -15,7 +15,7 @@ jobs:
 
       - name: Rust 1.97.0 + wasm target
         run: |
-          rustup toolchain install 1.97.0 --profile minimal --component rustfmt clippy
+          rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
           rustup target add --toolchain 1.97.0 wasm32-wasip1
           rustup default 1.97.0
 
