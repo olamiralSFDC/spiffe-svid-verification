@@ -1,0 +1,44 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  make-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust 1.97.0 + wasm target
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+          rustup target add --toolchain 1.97.0 wasm32-wasip1
+          rustup default 1.97.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Anypoint CLI + PDK plugin + cargo-anypoint
+        run: |
+          npm install -g anypoint-cli-v4
+          anypoint-cli-v4 plugins:install anypoint-pdk-plugin
+          cargo install cargo-anypoint@1.11.0 --locked
+
+      - name: Local-build group id (the committed placeholder is rejected by the CLI)
+        run: sed -i 's/<YOUR_ANYPOINT_ORG_ID>/3f2b8c1e-5d4a-4e7b-9a60-1c2d3e4f5a6b/' Cargo.toml
+
+      - name: Let the flexctl container write tests/config/registration.yaml
+        run: mkdir -p tests/config && chmod 777 tests/config
+
+      - name: Format + clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --lib
+
+      - name: make test (unit + pdk-unit + Docker integration, real mTLS)
+        run: make test

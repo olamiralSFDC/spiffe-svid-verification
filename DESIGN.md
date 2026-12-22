@@ -37,20 +37,22 @@ A JWT-SVID is a JWS (compact serialization). Verification steps:
 7. On success → the `spiffe://` ID is the verified identity.
 
 ### 2b. X.509-SVID (SPIFFE spec: standards/X509-SVID.md)
-SPIFFE ID = the single URI SAN (`spiffe://…`) in the client cert, presented via mTLS.
-1. Require mTLS + Flex **SSL forwarding** (ingress option). The gateway forwards client-cert headers:
-   `x-ssl-client-verify` (SUCCESS/FAIL), `x-ssl-client-cert` (full cert), `x-ssl-client-dn`, etc.
-2. Reject unless `x-ssl-client-verify: SUCCESS` (chain already validated against the mTLS trust context /
-   SPIFFE trust bundle configured as the CA truststore).
-3. Parse `x-ssl-client-cert` (Rust `x509-parser`, WASM-compatible) → read the SAN extension.
-4. Enforce SPIFFE X.509 rules: **exactly one URI SAN**; reject if 0 or >1 URI SANs. That URI = the SPIFFE ID.
-5. Optional: `trustDomainAllowlist`.
-6. On success → the `spiffe://` ID is the verified identity.
+SPIFFE ID = the URI SAN (`spiffe://…`) of the client cert presented via mTLS.
+1. The Flex listener terminates TLS with the `tls` policy (`requireClientCertificate: true`, `trustedCA` = the
+   SPIFFE CA). Chain validation therefore happens at the TLS handshake; bad/missing certs never reach the policy.
+2. The policy reads the **TLS-session attributes** through the proxy-wasm stream properties
+   (`connection.mtls`, `connection.uri_san_peer_certificate`) — unforgeable by the client. No cert parsing, no
+   `x509-parser` dependency.
+3. **Headers are never trusted.** Empirically (Flex 1.13.0) a self-managed Flex neither sets nor strips
+   `x-ssl-client-verify` / `x-ssl-client-cert` (they are a Managed Omni "Forward SSL Session" feature), so the
+   policy ignores them and removes client-supplied copies before the request goes upstream.
+4. No mTLS session → reject (`no_client_cert`); no URI SAN → reject (`no_uri_san`).
+5. Only the first URI SAN is exposed to policies; "exactly one URI SAN" is guaranteed by the issuing CA (SPIRE).
+6. Optional: `trustDomainAllowlist`. On success → the `spiffe://` ID is the verified identity.
 
 > Note on trust-bundle rotation for X.509: chain validation is done by the gateway's mTLS trust context
-> (configured truststore), not in-policy. SPIFFE trust-bundle auto-rotation for the CA truststore is a
-> gateway/deployment concern (standard mTLS trust management), not this policy's job. The policy enforces the
-> SPIFFE-specific leaf rules (single URI SAN, `spiffe://` format, trust-domain allowlist).
+> (`trustedCA`), not in-policy. CA rotation is a deployment concern. The policy enforces the SPIFFE-specific
+> leaf rules (`spiffe://` format, trust-domain allowlist).
 
 ## 3. Config schema (draft)
 
@@ -92,7 +94,6 @@ required when svidType includes jwt.
 - Mode-B JWKS fetch + cache + rotation (the `KeySource::Jwks` path).
 - JWS signature verification + crypto stack (rsa 0.9, p256/p384 0.14, sha2, base64).
 - Build/test/publish scaffold (Makefile, definition/gcl.yaml, PDK 1.11, cargo-anypoint).
-- NEW dep: `x509-parser` (WASM-compatible) for the X.509-SVID SAN parsing.
 
 ## 6. Test plan (production-grade)
 
@@ -100,15 +101,15 @@ required when svidType includes jwt.
 - JWT-SVID: valid→allow; bad sig→deny; `alg:none`→deny; expired→deny; missing/wrong `aud`→deny;
   `sub` not `spiffe://`→deny; root-path spiffe id→deny; trust-domain not in allowlist→deny; key rotation
   (new kid in bundle)→allow; scalar claim propagation to `claims.spiffe_id`.
-- X.509-SVID: `verify=SUCCESS` + single URI SAN→allow; `verify=FAIL`→deny; 0 URI SAN→deny; 2 URI SANs→deny;
-  non-spiffe URI→deny; trust-domain allowlist.
+- X.509-SVID: mTLS session + spiffe URI SAN→allow; no mTLS→deny; no URI SAN→deny; non-spiffe URI→deny;
+  forged `x-ssl-client-*` headers ignored + stripped; trust-domain allowlist.
 - Config: enforce vs observe; propagation claim/header/both; validation errors.
 
 **Integration (pdk-test, real `mulesoft/flex-gateway:1.13.0` in Docker):**
 - JWT-SVID end-to-end: mint a JWT-SVID signed by a test trust-domain key; serve bundle via JWKS; valid→200,
   tampered/expired/wrong-aud→401; verify `claims.spiffe_id` reaches a downstream MCP ABAC rule.
-- X.509-SVID end-to-end: mTLS with a SPIFFE-style client cert (SAN `spiffe://…`); SSL forwarding on;
-  valid→200, FAIL/no-SAN→401.
+- X.509-SVID end-to-end through REAL mTLS (`tls` policy listeners, throwaway PKI): valid SVID→200; no cert /
+  untrusted CA→handshake refused; no-SAN / non-spiffe SAN→401; forged `x-ssl-client-*` never trusted.
 
 **Live validation:** apply on the connected gateway + run both flows (as we did for the signature + ABAC
 policies), capture evidence.
