@@ -6,10 +6,10 @@ the verified `spiffe://` ID to the authorization layer (MCP ABAC / Cedar). This 
 **workload identity** — the one trust scenario (Signature + Workload Identity, #34 scenario 6) not covered by
 the stock policies.
 
-> **Status: PROVEN + LIVE-VALIDATED.** Compiles to WASM; **34 automated tests** pass (14 native crypto/logic +
-> 12 X.509-SVID in-process pdk-unit + 8 JWT-SVID integration against a **real Flex Gateway in Docker**). Both
-> SVID types were then **validated end-to-end on a live connected Flex 1.13.0 gateway** (JWT-SVID 8/8, X.509-SVID
-> 7/7, identity propagation confirmed on both). This moves #34 scenario 6 from "achievable via custom policy" to
+> **Status: PROVEN.** Compiles to WASM; **35 native unit tests + 14 X.509-SVID in-process pdk-unit tests + 2 Docker
+> integration suites against a real Flex Gateway** (JWT-SVID: 8 cases; X.509-SVID through **real mTLS**: 11 cases)
+> all pass, consistently, via `make test`. JWT-SVID was also validated end-to-end on a live connected Flex 1.13.0
+> gateway. This moves #34 scenario 6 from "achievable via custom policy" to
 > **"proven via custom policy."** (Validated in our PoC lab, 2026-12-02.)
 
 ---
@@ -26,11 +26,12 @@ A caller presents a **SPIFFE SVID** — either type — and the policy verifies 
 5. enforces the **mandatory `exp` and `aud`** claims (per the SPIFFE JWT-SVID spec);
 6. requires the **`sub`** to be a valid `spiffe://` ID.
 
-**X.509-SVID** (an mTLS client cert, forwarded by the gateway's SSL-forwarding):
-1. requires `x-ssl-client-verify: SUCCESS` (the chain verified at the TLS layer);
-2. parses the forwarded client cert (`x-ssl-client-cert`, percent-decoded);
-3. extracts the **single URI SAN** = the `spiffe://` ID (SPIFFE requires **exactly one** URI SAN — zero,
-   two, or a non-`spiffe://` URI is rejected).
+**X.509-SVID** (the mTLS client certificate of the TLS session):
+1. the Flex listener (`tls` policy, `requireClientCertificate: true`, `trustedCA`) verifies the client cert at the
+   TLS handshake — bad/missing certs never reach the policy;
+2. the policy reads the **TLS-session attributes** (mTLS established + peer-cert URI SAN) — never request headers;
+   any client-supplied `x-ssl-client-verify` / `x-ssl-client-cert` is **ignored and stripped**;
+3. the URI SAN must be a well-formed `spiffe://` ID (no SAN / non-`spiffe://` is rejected).
 
 Both paths then apply an optional **trust-domain allowlist** and propagate the verified ID. Anything absent /
 malformed / wrong-alg / untrusted-key / expired / wrong-aud / non-spiffe / wrong-trust-domain is **rejected**
@@ -90,37 +91,53 @@ cargo install --locked cargo-generate@0.22.0
 anypoint-cli-v4 plugins:install anypoint-pdk-plugin        # needs the cafile fix below
 make setup                                                 # installs cargo-anypoint + llvm-cov
 
-make gen-keys       # generate throwaway test keys + X.509 cert fixtures + mint signed JWT fixtures
+make gen-keys       # generate throwaway test keys + mTLS PKI + mint signed JWT fixtures
 make build          # compile the policy to WASM (target/wasm32-wasip1/release/*.wasm)
-cargo +1.97.0 test --lib               # native crypto/logic unit tests (14)
-cargo +1.97.0 test --test x509_svid    # X.509-SVID in-process pdk-unit tests (12)
-make test                              # JWT-SVID integration tests in a real Flex gateway (Docker, 8)
+cargo +1.97.0 test --lib               # native crypto/logic unit tests (35)
+cargo +1.97.0 test --test x509_svid    # X.509-SVID in-process pdk-unit tests (14)
+make test                              # everything, serially, incl. the two Docker suites (JWT-SVID 8 cases, real-mTLS X.509 11 cases)
 ```
 
-> **Integration test entry point: `make test`.** The JWT-SVID integration tests (`tests/jwt_svid.rs`) require
-> pre-generated test keys and fixtures — `make test` calls `gen-test-keys.sh` automatically before running
-> them. Do **not** run `cargo test --test jwt_svid` directly without first running `./gen-test-keys.sh` and
-> `cargo run --example mint_fixtures`; the fixtures will be absent and all integration tests will fail.
+> **Integration test entry point: `make test`.** The Docker suites (`tests/jwt_svid.rs`, `tests/x509_mtls.rs`)
+> need pre-generated test material — `make test` generates it (`gen-test-keys.sh`, `gen-mtls-certs.sh`,
+> `mint_fixtures`) and runs the tests **serially** (`--test-threads=1`). Each suite starts ONE Flex container,
+> waits until its listeners actually answer, and retries only connection-level errors (never an HTTP status).
+> Do **not** run `cargo test --test jwt_svid` directly on a clean checkout: the fixtures will be absent.
 
-> **First run must create test material.** The signing **private** keys and the X.509 fixture signing key are
-> test-only and are **not shipped**. `make gen-keys` creates disposable keys (`tests/keys/*.pem`,
-> `tests/fixtures/svid-key.pem`), regenerates the X.509 cert fixtures, and re-mints the JWT-SVID / bundle
-> fixtures. `make test` also does this automatically if the material is missing. Never reuse these keys.
+> **CI:** `.github/workflows/test.yml` runs `cargo fmt --check`, `cargo clippy --lib` and `make test` on every push/PR.
+
+> **First run must create test material.** The signing **private** keys and the throwaway mTLS PKI
+> (`tests/mtls/`, 2-day validity) are test-only and are **not shipped**. `make gen-keys` creates them and
+> re-mints the JWT-SVID / bundle fixtures; `make test` also does this automatically if the material is missing.
+> Never reuse these keys.
 
 ### Regenerate fixtures (if keys change)
 ```bash
 ./gen-test-keys.sh                  # new EC/RSA keypairs in tests/keys/
-./gen-x509-fixtures.sh              # new X.509-SVID cert fixtures (tests/fixtures/svid-*.pem)
+./gen-mtls-certs.sh                 # new throwaway mTLS PKI (CA, server cert, SVID client certs) in tests/mtls/
 cargo run --example mint_fixtures   # re-mint tests/fixtures/{svid-*.jwt, bundle*.json}
 ```
 
 ## Test evidence (2026-12-02)
-**Native (`cargo +1.97.0 test --lib`):** 14 passed — SPIFFE ID validation, trust-domain parsing, JWK→PEM
-round-trips, key-selection by `kid`/`use`, and the **percent-encoded-PEM cert decode** (see below).
+**Native (`cargo +1.97.0 test --lib`):** 35 passed — SPIFFE ID validation, trust-domain parsing, JWK→PEM
+round-trips, key-selection by `kid`/`use`, JWS/claim rules.
 
-**X.509-SVID in-process (`cargo +1.97.0 test --test x509_svid`, pdk-unit):** 12 passed — valid cert / verify
-FAILED / missing verify / missing cert / no URI SAN / two URI SANs / non-spiffe URI / trust-domain allow+deny /
-observe mode / header propagation / **percent-encoded PEM**.
+**X.509-SVID in-process (`cargo +1.97.0 test --test x509_svid`, pdk-unit):** 14 passed — mTLS session with a
+valid SVID / no mTLS session / no URI SAN / non-spiffe URI / trust-domain allow+deny / observe mode / claim and
+header propagation / **forged `x-ssl-client-*` headers ignored and stripped**.
+
+**X.509-SVID through real mTLS (`tests/x509_mtls.rs`, real Flex 1.13.0 in Docker, `make test`):** 11 cases on three
+real https listeners (`tls` policy):
+| Case | Result |
+|---|---|
+| valid SVID (required-mTLS listener), with and without forged `x-ssl-client-*` headers | **202**, identity forwarded, forged headers **not** forwarded upstream |
+| no client cert + forged `x-ssl-client-verify: SUCCESS` / `x-ssl-client-cert` (required listener) | **TLS handshake refused** |
+| SVID signed by an untrusted CA | **TLS handshake refused** |
+| CA-signed cert without URI SAN / with an `https://` URI SAN | **401** |
+| listener with `requireClientCertificate: false`: no cert + forged headers; even a valid cert | **401** (fail closed: policy sees no mTLS session) |
+| valid SVID, trust domain not in allowlist | **401** |
+
+Mutation check: disabling the header stripping makes the "forged headers" case fail (the upstream receives them).
 
 **JWT-SVID integration (real `mulesoft/flex-gateway` in Docker, `make test`):** 8 passed —
 | Case | Input | Result |
@@ -130,15 +147,14 @@ observe mode / header propagation / **percent-encoded PEM**.
 | rotated `kid` | SVID + bundle both under `td-key-2` | **202** |
 | expired / wrong-aud / non-spiffe sub / wrong-`use` key / no token | — | **401** |
 
-**Live, connected gateway (Flex 1.13.0):** JWT-SVID **8/8** and X.509-SVID **7/7** end-to-end, with identity
-propagation confirmed — the upstream received `x-spiffe-id: spiffe://bv.com.br/ns/payments/sa/checkout` on both
-paths. Fixtures are **real ES256-signed tokens and real openssl certs**, not stubs.
+**Live, connected gateway (Flex 1.13.0):** JWT-SVID **8/8** end-to-end, with identity propagation confirmed —
+the upstream received `x-spiffe-id: spiffe://bv.com.br/ns/payments/sa/checkout`. X.509-SVID is validated through
+real mTLS in the Docker suite above. Fixtures are **real ES256-signed tokens and real openssl certificates**.
 
-### A bug the live run caught (why live validation mattered)
-Flex/Envoy **SSL-forwarding percent-encodes the whole forwarded PEM**, so the cert's base64 body (`/ + =`)
-arrives as `%2F %2B %3D`. The first decoder only reversed whitespace escapes → corrupted base64 →
-`cert_parse_failed`. The in-process tests had passed *raw* PEM and never hit it. Fixed with a full
-`percent_decode()` and locked in with regression tests at **both** the native and pdk-unit levels.
+### What round-2 review changed for X.509-SVID
+Self-managed Flex 1.13.0 **neither sets nor strips** `x-ssl-client-verify` / `x-ssl-client-cert` (those headers
+belong to Managed Omni Gateway's "Forward SSL Session"). The first versions trusted them, which a caller could
+forge. The policy now reads the identity from the TLS session itself and strips client copies.
 
 ## Toolchain gotchas (carried for the handoff)
 1. **Rust version window.** `cargo-anypoint` 1.11 needs rustc **≥1.97**; newer Rust has a `wasm32-wasip1`
@@ -150,16 +166,17 @@ arrives as `%2F %2B %3D`. The first decoder only reversed whitespace escapes →
 3. **PDK plugin name** is `anypoint-pdk-plugin` (installed via `anypoint-cli-v4 plugins:install`).
 4. **`pdk-jwt-lib`** supports **RSA (256/384/512)** and **ECDSA (ES256/384)** — not ES512/P-521, not EdDSA.
    So `ES512` is excluded from the alg allowlist and defaults.
-5. **X.509-SVID requires SSL-forwarding** on the gateway (mTLS + forwarded client-cert headers). The policy
-   consumes `x-ssl-client-verify` + `x-ssl-client-cert`; it does not terminate TLS itself.
-
-> ⚠️ **Security requirement:** the gateway MUST strip client-supplied `x-ssl-client-cert` and
-> `x-ssl-client-verify` headers and only set them after mTLS certificate verification. Without
-> this, a caller could forge their SPIFFE identity by sending these headers directly.
+5. **X.509-SVID requires mTLS terminated at Flex itself:** the `tls` policy with `requireClientCertificate: true`
+   and `trustedCA` = the SPIFFE CA ([policies-included-tls](https://docs.mulesoft.com/gateway/latest/policies-included-tls),
+   [local-tls-config](https://docs.mulesoft.com/gateway/latest/local-tls-config)). The policy never trusts
+   `x-ssl-client-*` headers. Only the first URI SAN is visible to a policy, so "exactly one URI SAN" is
+   guaranteed by the issuing CA (keep `trustedCA` limited to SPIFFE issuers).
+6. **Behind a TLS-terminating load balancer** the client cert never reaches Flex → every X.509 request is
+   rejected (fail closed). Terminate mTLS at Flex, or use JWT-SVID.
 
 ## Security notes
 - **Fail-closed by default** (invalid config → won't load; missing/bad SVID → reject in enforce mode).
-- **Demo keys only.** `tests/keys/*private*.pem` and `tests/fixtures/svid-key.pem` are throwaway and gitignored.
+- **Demo keys only.** `tests/keys/*private*.pem` and `tests/mtls/` are throwaway and gitignored.
   The generated `registration.yaml` (gateway connection token) is gitignored — never commit/share it.
 - Algorithm allowlist defends against alg-confusion/downgrade; the trust-domain allowlist restricts which
   SPIFFE trust domains are accepted; claim-based propagation keeps the identity inside the trust boundary.
@@ -170,12 +187,13 @@ arrives as `%2F %2B %3D`. The first decoder only reversed whitespace escapes →
 | `DESIGN.md` | Design rationale (two-policy split, inbound/response-hook, propagation, phase 2). |
 | `definition/gcl.yaml` | Policy config schema (→ generates `src/generated/config.rs`). |
 | `src/lib.rs` | Policy implementation (request/response filters, both SVID flows). |
-| `src/spiffe.rs` | SPIFFE ID validation, cert URI-SAN extraction, percent-decode. |
+| `src/spiffe.rs` | SPIFFE ID validation and trust-domain parsing. |
 | `src/jwk.rs` | JWK→PEM + JWKS fetch/cache/rotation + `use:jwt-svid` key selection. |
 | `tests/x509_svid.rs` | X.509-SVID in-process pdk-unit tests. |
-| `tests/jwt_svid.rs` | JWT-SVID integration tests (real Flex + mock backend). |
+| `tests/jwt_svid.rs` | JWT-SVID integration suite (one real Flex, 4 listeners + mock backend). |
+| `tests/x509_mtls.rs` | X.509-SVID integration suite through real mTLS (one real Flex, 3 https listeners). |
 | `tests/keys/`, `tests/fixtures/`, `examples/mint_fixtures.rs` | Test keys, SVID/bundle fixtures, and the minter. |
-| `gen-test-keys.sh`, `gen-x509-fixtures.sh` | Regenerate throwaway keys + X.509 cert fixtures. |
+| `gen-test-keys.sh`, `gen-mtls-certs.sh` | Regenerate throwaway keys + mTLS PKI. |
 | `rust-toolchain.toml` | Pins Rust 1.97.0 (see gotcha #1). |
 
 ## Release

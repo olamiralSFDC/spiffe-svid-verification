@@ -39,7 +39,22 @@ Workload identity verification at the gateway — authenticates the caller's SPI
 
 ## Overview
 
-**SPIFFE/SVID Verification** implements the workload identity layer for any proxy on the Omni Gateway — MCP, REST API, LLM, or HTTP. The policy is protocol-agnostic: it operates entirely at the HTTP layer, reads from headers or the mTLS certificate, and has no dependency on the request body format. It verifies that the calling workload holds a valid [SPIFFE](https://spiffe.io) (Secure Production Identity Framework for Everyone) identity issued by a trusted authority, then propagates the verified `spiffe://` ID as a claim so downstream policies — such as MCP Simplified ABAC or Cedar-based access control — can make authorization decisions keyed on workload identity.
+**SPIFFE/SVID Verification** implements the workload identity layer for any proxy on the Omni Gateway — MCP, REST API, LLM, or HTTP. The policy is protocol-agnostic: it operates entirely at the HTTP layer, reads the JWT-SVID from a header or the X.509-SVID from the mTLS session, and has no dependency on the request body format. It verifies that the calling workload holds a valid [SPIFFE](https://spiffe.io) (Secure Production Identity Framework for Everyone) identity issued by a trusted authority, then propagates the verified `spiffe://` ID as a claim so downstream policies — such as MCP Simplified ABAC or Cedar-based access control — can make authorization decisions keyed on workload identity.
+
+### How this differs from the GA JWT Validation policy
+
+The GA [JWT Validation](https://docs.mulesoft.com/gateway/latest/policies-included-jwt-validation) policy validates a generic JWT (typically a user or application token from an OAuth/OIDC provider) against a JWKS or a configured key and checks claims you configure. **SPIFFE/SVID Verification is not a replacement for it** — it adds the SPIFFE-specific rules a generic JWT validator does not know about:
+
+| Capability | JWT Validation (GA) | SPIFFE/SVID Verification |
+|---|---|---|
+| Trust material | JWKS URL or static key of an identity provider | SPIFFE **trust bundle** (a JWKS); only keys marked `"use": "jwt-svid"` are used, with cache, bounded stale-serve and rotation by `kid` |
+| Subject rules | Any `sub` | `sub` must be a well-formed `spiffe://<trust-domain>/<path>` ID (leaf workload, not a bare trust domain) |
+| Mandatory claims | Configurable | `aud` and `exp` always required (JWT-SVID spec); `none` and symmetric algorithms never accepted |
+| Trust-domain control | — | `trustDomainAllowlist` |
+| X.509-SVID (mTLS) | — | Reads the verified client certificate from the TLS session and applies the same ID rules and allowlist |
+| Output | Validated claims | Verified `spiffe://` ID propagated as `claims.<claimName>` (for MCP Simplified ABAC / Cedar) and optionally as a header |
+
+**When to choose which:** use **SPIFFE/SVID Verification** when the caller is a *workload* holding a SPIFFE SVID (SPIRE, Istio, other SPIFFE runtimes) and you want its `spiffe://` identity to drive authorization. Use **JWT Validation** for end-user or OAuth/OIDC application tokens. The two can be bound on the same instance when a request carries both (for example, a JWT-SVID in a custom header plus a user token in `Authorization`).
 
 SPIFFE is an open standard for workload identity in distributed systems. A SPIFFE Verifiable Identity Document (SVID) is the cryptographic proof of that identity, issued by a SPIFFE-compliant runtime such as [SPIRE](https://spiffe.io/docs/latest/spire-about/).
 
@@ -62,9 +77,9 @@ Calling workload (holds a SPIFFE SVID)
         │    3. Verify signature, aud, exp, sub = valid spiffe:// ID
         │
         └─ X.509-SVID path:
-             1. Read x-ssl-client-verify (must be SUCCESS)
-             2. Read x-ssl-client-cert (PEM, URL-encoded)
-             3. Parse leaf cert, extract single URI SAN = spiffe:// ID
+             1. Gateway listener (tls policy) verifies the client cert at the TLS handshake
+             2. Read the TLS-session attributes (mTLS established? URI SAN of the peer cert)
+             3. URI SAN must be a valid spiffe:// ID  (x-ssl-client-* headers are ignored + stripped)
         │
         ▼ (both paths converge)
   Trust domain allowlist check
@@ -109,7 +124,7 @@ A2A (Agent-to-Agent) traffic is standard HTTP regardless of spec version (v0.3 o
 |---|---|
 | **SPIFFE runtime** | The calling workload must hold a valid SVID issued by a SPIFFE-compliant runtime (e.g. SPIRE). The gateway does not issue SVIDs. |
 | **JWT-SVID** | A reachable SPIFFE trust bundle endpoint (`bundleJwksUrl`). The bundle is a JWKS; keys with `"use": "jwt-svid"` are used for verification. |
-| **X.509-SVID** | mTLS configured on the gateway so the client certificate is forwarded by the TLS terminator in `x-ssl-client-cert` (PEM, URL-percent-encoded) and the chain verification result in `x-ssl-client-verify` (`SUCCESS` = valid chain). **⚠️ Security requirement:** the gateway MUST strip client-supplied `x-ssl-client-cert` and `x-ssl-client-verify` headers and only set them after mTLS certificate verification. Without this, a caller could forge their SPIFFE identity by sending these headers directly. |
+| **X.509-SVID** | A **self-managed Flex Gateway listener that terminates TLS and verifies client certificates itself**: the [`tls` policy](https://docs.mulesoft.com/gateway/latest/policies-included-tls) with `requireClientCertificate: true` and `trustedCA` set to your SPIFFE CA / trust bundle (see [Local TLS configuration](https://docs.mulesoft.com/gateway/latest/local-tls-config)). The policy reads the verified peer certificate from the TLS session — it does **not** rely on `x-ssl-client-verify` / `x-ssl-client-cert` headers. See [X.509-SVID](#x509-svid) for the full trust model. |
 | **Omni Gateway** | Flex gateway v1.11.0 or later. |
 
 ---
@@ -192,11 +207,17 @@ A JWT-SVID is a compact JWS (JSON Web Signature) that encodes a workload's SPIFF
 An X.509-SVID is an mTLS client certificate whose workload identity is encoded in a URI Subject Alternative Name (SAN). The SPIFFE specification requires exactly one URI SAN in the leaf certificate, and that URI must be a valid `spiffe://` ID.
 
 **Verification steps:**
-1. The gateway's TLS terminator performs the mTLS handshake and chain verification.
-2. The result is forwarded in `x-ssl-client-verify`. The policy requires the value `SUCCESS`; any other value (e.g. `FAILED`, `NONE`) rejects the request.
-3. The client certificate PEM is forwarded in `x-ssl-client-cert` (URL-percent-encoded by the gateway).
-4. The policy parses the leaf certificate, extracts the URI SAN, and validates it is a well-formed `spiffe://` ID.
-5. Zero URI SANs or more than one URI SAN in the leaf certificate → rejected (not a valid SVID).
+1. The Flex listener terminates TLS using the [`tls` policy](https://docs.mulesoft.com/gateway/latest/policies-included-tls) with `requireClientCertificate: true` and `trustedCA` = your SPIFFE CA / trust bundle. A client without a certificate, or with one not signed by that CA, **fails at the TLS handshake** and never reaches the policy.
+2. The policy reads the connection attributes of the TLS session (`connection.mtls` — was a verified client certificate presented — and the peer certificate's URI SAN). Nothing is read from request headers.
+3. No mTLS session → rejected (`no_client_cert`). No URI SAN → rejected (`no_uri_san`).
+4. The URI SAN must be a well-formed `spiffe://` ID (trust-domain / path rules) and pass `trustDomainAllowlist`.
+
+**Why the `x-ssl-client-*` headers are not used.** Self-managed Flex Gateway **neither sets nor strips** `x-ssl-client-verify` / `x-ssl-client-cert` — "SSL forwarding" with those headers is a *Managed Omni Gateway* ingress option ("Forward SSL Session"), not something a self-managed Flex listener produces. A policy that trusted them would let any caller forge `x-ssl-client-verify: SUCCESS`. This policy therefore (a) never reads them and (b) **removes any client-supplied copy** of both headers before the request continues upstream, so an upstream that does trust them is also protected. This is covered by an integration test through real mTLS (see [Build and publish](#build-and-publish)).
+
+**Configuration checklist (self-managed Flex):**
+- TLS must terminate **at Flex itself** (not at a load balancer in front of it). If a load balancer terminates TLS, the client certificate never reaches the policy and every request is rejected (fail closed).
+- Use `requireClientCertificate: true`. Observed on Flex 1.13.0: with `false` the listener does not request a client certificate at all, so the policy fails closed.
+- Only the **first** URI SAN of the peer certificate is exposed to the policy. The "exactly one URI SAN" rule of the X.509-SVID spec is therefore guaranteed by the issuing CA (SPIRE always issues exactly one), not re-checked by the gateway: restrict `trustedCA` to your SPIFFE CA.
 
 ---
 
@@ -268,7 +289,26 @@ Verify workload identity from an mTLS client certificate:
 }
 ```
 
-> mTLS must be configured on the gateway so the client certificate is forwarded in `x-ssl-client-cert` and the verification result in `x-ssl-client-verify`.
+> The Flex listener must terminate TLS with the `tls` policy (`requireClientCertificate: true`, `trustedCA` = your SPIFFE CA). Example binding:
+>
+> ```yaml
+> apiVersion: gateway.mulesoft.com/v1alpha1
+> kind: PolicyBinding
+> metadata:
+>   name: mcp-mtls
+> spec:
+>   targetRef: { kind: ApiInstance, name: mcp-api }
+>   policyRef: { name: tls }
+>   config:
+>     requireClientCertificate: true
+>     trustedCA: |
+>       -----BEGIN CERTIFICATE-----   # your SPIFFE CA / trust bundle
+>     certificate:
+>       key: |
+>         -----BEGIN PRIVATE KEY-----
+>       crt: |
+>         -----BEGIN CERTIFICATE-----
+> ```
 
 ### Accept both SVID types
 
@@ -432,8 +472,11 @@ cargo +1.97.0 test --lib
 # Regenerate JWT-SVID test fixtures after trust bundle or key changes
 cargo +1.97.0 run --example mint_fixtures
 
-# Regenerate X.509-SVID test fixtures (PEM certs with SPIFFE URI SANs)
-bash gen-x509-fixtures.sh
+# Regenerate the throwaway mTLS PKI (CA, server cert, X.509-SVID client certs) used by the real-mTLS test
+bash gen-mtls-certs.sh
+
+# Full suite: unit + pdk-unit + Docker integration tests (JWT-SVID suite and real-mTLS X.509-SVID suite)
+make test
 
 # Publish a release version to Exchange
 make release
@@ -449,7 +492,7 @@ Apply the **definition** asset in API Manager, not the `-flex` implementation as
 ### Applying in API Manager
 
 1. Add **SPIFFE/SVID Verification** at order 1 in the policy chain.
-2. Configure `bundleJwksUrl` and `audience` for JWT-SVID, or ensure mTLS forwarding is set up for X.509-SVID.
+2. Configure `bundleJwksUrl` and `audience` for JWT-SVID, or terminate mTLS on the Flex listener (`tls` policy with `requireClientCertificate: true`) for X.509-SVID.
 3. Set `propagateAsClaim = true` (default) so the verified `spiffe://` ID is available to downstream policies.
 4. Add MCP Simplified ABAC at order 2 to gate tool access by `claims.spiffe_id`.
 5. Start with `enforcement: observe`, validate the logs, then switch to `enforce`.
@@ -472,9 +515,15 @@ A: If `jwksServeStaleOnError = true` (the default), the policy serves the last c
 
 ---
 
-**Q: Why does X.509-SVID trust the `x-ssl-*` headers?**
+**Q: Does X.509-SVID trust the `x-ssl-client-*` headers?**
 
-A: Those headers are set by the gateway's own TLS terminator after it completes the mTLS handshake and verifies the client certificate chain. The policy trusts them because they originate from within the gateway infrastructure. **The gateway must be configured to strip any client-supplied `x-ssl-client-verify` and `x-ssl-client-cert` headers from inbound requests** before the TLS terminator adds its own. Without that stripping, an attacker could forge a passing `x-ssl-client-verify: SUCCESS` header and bypass mTLS verification. This is a standard SSL-forwarding security requirement in Flex Gateway.
+A: No. Self-managed Flex Gateway neither sets nor strips `x-ssl-client-verify` / `x-ssl-client-cert` (they belong to the Managed Omni Gateway "Forward SSL Session" option), so a policy that trusted them could be bypassed with a forged `x-ssl-client-verify: SUCCESS`. This policy reads the identity from the TLS session itself (the verified peer certificate's URI SAN), ignores those headers, and removes any client-supplied copy before the request goes upstream. Configure the listener with the `tls` policy (`requireClientCertificate: true`, `trustedCA`). Verified end-to-end through real mTLS in the integration tests.
+
+---
+
+**Q: Why is only one URI SAN checked?**
+
+A: The gateway exposes the first URI SAN of the peer certificate to the policy. The SPIFFE rule "exactly one URI SAN" is therefore enforced by the issuing CA (SPIRE issues exactly one) — keep `trustedCA` limited to your SPIFFE CA so no other issuer can mint certificates for the listener.
 
 ---
 
@@ -518,7 +567,9 @@ A: No. The `none` algorithm is never accepted regardless of the `allowedAlgorith
 | SPIRE (SPIFFE runtime) | https://spiffe.io/docs/latest/spire-about/ |
 | MuleSoft PDK overview | https://docs.mulesoft.com/pdk/latest/policies-pdk-overview |
 | Flex Gateway — custom policies | https://docs.mulesoft.com/gateway/latest/policies-custom-overview |
-| Flex Gateway — TLS (SSL-forwarding / mTLS) | https://docs.mulesoft.com/gateway/latest/flex-gateway-secure-api-with-mtls |
+| Flex Gateway — TLS policy (inbound mTLS) | https://docs.mulesoft.com/gateway/latest/policies-included-tls |
+| Flex Gateway — local TLS configuration | https://docs.mulesoft.com/gateway/latest/local-tls-config |
+| GA JWT Validation policy | https://docs.mulesoft.com/gateway/latest/policies-included-jwt-validation |
 | MCP Simplified ABAC policy | (see Exchange — `mcp-simplified-abac`) |
 
 ---
@@ -532,8 +583,8 @@ A: No. The `none` algorithm is never accepted regardless of the `allowedAlgorith
 | `token expired` rejection | The JWT-SVID `exp` claim is in the past. | The SPIFFE runtime must issue short-lived SVIDs (typically 1 hour) and rotate them before expiry. Check the runtime's rotation schedule. |
 | `invalid spiffe id` rejection | The JWT `sub` or X.509 URI SAN is not a well-formed `spiffe://` ID. | Verify the SPIFFE runtime is configured to issue leaf SVIDs with a valid path component (e.g. `spiffe://example.com/service/name`, not just `spiffe://example.com`). |
 | `trust domain not allowed` rejection | The SVID's trust domain is not in `trustDomainAllowlist`. | Add the trust domain to the allowlist, or leave the allowlist empty to accept any verified trust domain. |
-| `x-ssl-client-verify` not `SUCCESS` | mTLS chain verification failed or the header is absent. | Verify mTLS is configured on the gateway and the calling workload presents a valid X.509-SVID during the TLS handshake. |
-| Zero or multiple URI SANs (X.509) | The client certificate is not a valid X.509-SVID. | The SPIFFE specification requires exactly one URI SAN in the leaf certificate. Verify the SPIFFE runtime is issuing correctly formed certificates. |
+| `no_client_cert` rejection (X.509) | The request reached the policy without a verified client certificate in the TLS session (TLS terminated upstream of Flex, `requireClientCertificate` not `true`, or no cert presented). | Terminate TLS on the Flex listener with the `tls` policy (`requireClientCertificate: true`, `trustedCA`). Headers such as `x-ssl-client-verify` are never used. |
+| `no_uri_san` rejection (X.509) | The client certificate has no URI SAN. | Verify the SPIFFE runtime issues X.509-SVIDs with the `spiffe://` ID as the URI SAN. |
 | `kid not found in bundle` | The JWT-SVID was signed with a key not present in the cached trust bundle. | The bundle may be stale. Wait for `jwksCacheTtlSeconds` to expire and retry. If the key is genuinely absent, check the SPIFFE runtime's key publication. |
 | Policy refuses to load | Both `propagateAsClaim` and `propagateAsHeader` are `false`, or `bundleJwksUrl` is missing for JWT-SVID. | Ensure at least one propagation option is enabled, and `bundleJwksUrl` + `audience` are set when `svidType` includes `jwt`. |
 | Config change does not take effect immediately | The gateway polls for config updates. | Wait ~15–30 seconds after saving and retry. |

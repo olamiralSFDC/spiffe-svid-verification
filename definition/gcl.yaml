@@ -6,9 +6,9 @@ metadata:
     title: SPIFFE/SVID Verification
     category: Custom
     description: >-
-      Verifies SPIFFE SVIDs at the gateway: JWT-SVID (JWS validated against the SPIFFE trust bundle
-      JWKS) and X.509-SVID (mTLS client cert; URI SAN). Fail-closed by default; propagates the
-      verified spiffe:// ID as a claim for MCP ABAC / Cedar.
+      Verifies SPIFFE SVIDs: JWT-SVID via trust-bundle JWKS (spiffe:// sub, trust-domain allowlist)
+      and X.509-SVID from the mTLS session. Unlike JWT Validation it is SPIFFE-aware and propagates
+      the ID as a claim for MCP ABAC. For workload identity, not users.
     metadata/interfaceScope: api,resource
 spec:
   extends:
@@ -24,9 +24,10 @@ spec:
         - both
       default: jwt
       description: >-
-        Which SVID type(s) to verify. "jwt" = JWT-SVID (a JWS in a header; validated against the
-        SPIFFE trust bundle). "x509" = X.509-SVID (mTLS client cert; spiffe:// ID in the URI SAN).
-        "both" = accept either (JWT checked first, then X.509).
+        Which SVID type(s) to verify. "jwt" = JWT-SVID (a JWS in a header; validated against the SPIFFE
+        trust bundle). "x509" = X.509-SVID (client certificate of the TLS session; spiffe:// ID in the
+        URI SAN; the gateway listener must require and verify client certificates, see the docs). "both"
+        = accept either (JWT checked first, then X.509).
     # --- JWT-SVID: token location + accepted algorithms ---
     tokenSource:
       type: string

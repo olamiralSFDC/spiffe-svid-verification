@@ -61,23 +61,23 @@ endif
 tests/keys/trusted-ec-private-pkcs8.pem:
 	@./gen-test-keys.sh
 
-# Generate the X.509-SVID cert fixtures (self-signed by a throwaway, gitignored key).
-tests/fixtures/svid-spiffe.pem:
-	@./gen-x509-fixtures.sh
+# Generate the throwaway mTLS PKI (CA, server cert, X.509-SVID client certs) for the real-mTLS test.
+tests/mtls/ca.pem:
+	@./gen-mtls-certs.sh
 
 .PHONY: gen-keys
-gen-keys: ## Generate throwaway test keypairs + X.509 cert fixtures + re-mint signed JWT fixtures
+gen-keys: ## Generate throwaway test keypairs + mTLS PKI + re-mint signed JWT fixtures
 	@./gen-test-keys.sh
-	@./gen-x509-fixtures.sh
+	@./gen-mtls-certs.sh
 	@cargo run --example mint_fixtures
 
 # Set TEST with a specific test name to run a single test using make test. Example: TEST=my_test
 TEST ?=
 
 .PHONY: test
-test: tests/keys/trusted-ec-private-pkcs8.pem tests/fixtures/svid-spiffe.pem build tests/config/registration.yaml ## Run integration tests
+test: tests/keys/trusted-ec-private-pkcs8.pem tests/mtls/ca.pem build tests/config/registration.yaml ## Run integration tests
 	@cargo run --example mint_fixtures
-	@cargo test $(TEST) -- --nocapture
+	@cargo test $(TEST) -- --nocapture --test-threads=1
 
 FORMAT     ?=
 OUTPUT_PATH ?=

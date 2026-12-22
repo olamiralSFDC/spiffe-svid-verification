@@ -11,10 +11,12 @@
 //     the SPIFFE trust bundle (a JWKS; keys with use="jwt-svid"), with mandatory aud + exp, and
 //     a `sub` that MUST be a valid spiffe:// id. Reuses the proven JWKS fetch+cache+rotation and
 //     JWS verification (jwk.rs + pdk-jwt-lib), same crypto core as the signature policy.
-//   * X.509-SVID — an mTLS client cert. The gateway's SSL-forwarding puts the client cert in
-//     `x-ssl-client-cert` and the chain-verify result in `x-ssl-client-verify`. We require
-//     verify=SUCCESS (chain already validated by the mTLS trust context) and parse the cert's
-//     single URI SAN = the spiffe:// id (SPIFFE requires exactly one URI SAN).
+//   * X.509-SVID — an mTLS client cert. The identity is read from the gateway's own TLS SESSION
+//     (Envoy connection attributes `connection.mtls` and `connection.uri_san_peer_certificate`),
+//     which exist only after the `tls` policy (requireClientCertificate/trustedCA) has validated
+//     the client certificate chain, and which a client cannot influence. Request headers are never
+//     trusted for identity: self-managed Flex neither sets nor strips x-ssl-client-* headers, so
+//     the policy ignores them and removes any client-supplied copy before the upstream sees it.
 //
 // Both paths converge on a verified `spiffe://` id, checked against an optional trust-domain
 // allowlist, then propagated.
@@ -45,9 +47,11 @@ const JWKS_CACHE_ID: &str = "spiffe-bundle";
 const BUNDLE_BACKOFF_KEY_PREFIX: &str = "spiffe-bundle-backoff:";
 const BUNDLE_BACKOFF_TTL_SECS: i64 = 30;
 
-// Flex SSL-forwarding headers (X.509-SVID path).
-const SSL_VERIFY_HEADER: &str = "x-ssl-client-verify";
-const SSL_CERT_HEADER: &str = "x-ssl-client-cert";
+// TLS-session attributes exposed by the gateway (X.509-SVID path). Unforgeable by the client.
+const TLS_MTLS_PROP: [&str; 2] = ["connection", "mtls"];
+const TLS_URI_SAN_PROP: [&str; 2] = ["connection", "uri_san_peer_certificate"];
+// Header-based SSL forwarding is never trusted; client-supplied copies are stripped.
+const CLIENT_SSL_HEADERS: [&str; 2] = ["x-ssl-client-verify", "x-ssl-client-cert"];
 
 /// Which SVID type(s) this policy accepts.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -478,32 +482,26 @@ fn stale_exceeds_limit(now: i64, stored_at: i64, max_stale_secs: i64) -> bool {
 
 // ---------- X.509-SVID ----------
 
-/// Verify an X.509-SVID presented via mTLS: require the gateway's chain-verify = SUCCESS, then
-/// parse the forwarded client cert and extract its single URI SAN = the spiffe:// id.
+/// Verify an X.509-SVID presented via mTLS from the TLS session: `mtls` is whether the downstream
+/// connection carried a client certificate (already chain-validated by the `tls` policy), and
+/// `uri_san` is that certificate's URI SAN = the spiffe:// id.
 ///
-/// SECURITY: This policy trusts the x-ssl-client-verify: SUCCESS header set by the gateway's TLS
-/// terminator. The gateway MUST be configured to strip client-supplied x-ssl-* headers and only
-/// set them after successful mTLS verification. See DOCUMENTATION.md.
-fn verify_x509_svid(verify_hdr: Option<String>, cert_hdr: Option<String>, s: &Settings) -> Verdict {
-    match verify_hdr.as_deref() {
-        Some(v) if v.eq_ignore_ascii_case("SUCCESS") => {}
-        Some(other) => {
-            return Verdict::Rejected("mtls_verify_failed", format!("x-ssl-client-verify={other}"))
-        }
-        None => {
-            return Verdict::Rejected(
-                "no_client_cert",
-                "no x-ssl-client-verify header (mTLS/SSL-forwarding not configured?)".to_string(),
-            )
-        }
+/// The gateway exposes only the FIRST URI SAN, so SPIFFE's "exactly one URI SAN" rule cannot be
+/// re-checked here; the issuing CA (SPIRE) is what guarantees it.
+fn verify_x509_svid(mtls: bool, uri_san: Option<String>, s: &Settings) -> Verdict {
+    if !mtls {
+        return Verdict::Rejected(
+            "no_client_cert",
+            "no validated client certificate on this connection (mTLS not presented/required)"
+                .to_string(),
+        );
     }
-    let cert_pem = match cert_hdr {
-        Some(c) if !c.is_empty() => c,
-        _ => return Verdict::Rejected("no_client_cert", "no x-ssl-client-cert header".to_string()),
-    };
-    match spiffe::spiffe_id_from_cert(&cert_pem) {
-        Ok(id) => finalize_spiffe_id(id, s),
-        Err((code, detail)) => Verdict::Rejected(code, detail),
+    match uri_san {
+        Some(id) if !id.is_empty() => finalize_spiffe_id(id, s),
+        _ => Verdict::Rejected(
+            "no_uri_san",
+            "client certificate has no URI SAN (no SPIFFE ID)".to_string(),
+        ),
     }
 }
 
@@ -576,10 +574,14 @@ async fn request_filter(
     s: &Settings,
     http: &HttpClient,
     cache: &dyn Cache,
+    props: &StreamProperties,
 ) -> Flow<()> {
     let now = chrono::Utc::now().timestamp();
     let hs = rs.into_headers_state().await;
     let h = |name: &str| hs.handler().header(name);
+    for name in CLIENT_SSL_HEADERS {
+        hs.handler().remove_header(name);
+    }
 
     // Try JWT-SVID first (if enabled), then X.509-SVID (if enabled).
     let mut verdict: Option<Verdict> = None;
@@ -593,7 +595,10 @@ async fn request_filter(
     // If JWT wasn't present/verified and X.509 is allowed, try the cert path.
     let jwt_ok = matches!(verdict, Some(Verdict::Verified(_)));
     if !jwt_ok && s.accepts_x509() {
-        let v = verify_x509_svid(h(SSL_VERIFY_HEADER), h(SSL_CERT_HEADER), s);
+        let mtls = props.read_property(&TLS_MTLS_PROP).is_some_and(|b| b.first() == Some(&1));
+        let uri_san =
+            props.read_property(&TLS_URI_SAN_PROP).and_then(|b| String::from_utf8(b).ok());
+        let v = verify_x509_svid(mtls, uri_san, s);
         // Prefer an X.509 success; otherwise keep whichever rejection is more informative.
         if matches!(v, Verdict::Verified(_)) || verdict.is_none() {
             verdict = Some(v);
@@ -691,14 +696,15 @@ pub async fn configure(
 
     let (sreq, creq) = (settings.clone(), cache.clone());
     let sres = settings.clone();
-    let filter = on_request(move |rs, auth: Authentication, http: HttpClient| {
-        let (s, c) = (sreq.clone(), creq.clone());
-        async move { request_filter(rs, &auth, &s, &http, c.as_ref()).await }
-    })
-    .on_response(move |rs, auth: Authentication| {
-        let s = sres.clone();
-        async move { response_filter(rs, &auth, &s).await }
-    });
+    let filter =
+        on_request(move |rs, auth: Authentication, http: HttpClient, props: StreamProperties| {
+            let (s, c) = (sreq.clone(), creq.clone());
+            async move { request_filter(rs, &auth, &s, &http, c.as_ref(), &props).await }
+        })
+        .on_response(move |rs, auth: Authentication| {
+            let s = sres.clone();
+            async move { response_filter(rs, &auth, &s).await }
+        });
 
     launcher.launch(filter).await?;
     Ok(())
