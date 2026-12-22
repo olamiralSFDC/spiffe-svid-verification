@@ -30,7 +30,7 @@ jobs:
           cargo install cargo-anypoint@1.11.0 --locked
 
       - name: Local-build group id (the committed placeholder is rejected by the CLI)
-        run: sed -i 's/<YOUR_ANYPOINT_ORG_ID>/00000000-0000-0000-0000-000000000000/' Cargo.toml
+        run: sed -i 's/<YOUR_ANYPOINT_ORG_ID>/3f2b8c1e-5d4a-4e7b-9a60-1c2d3e4f5a6b/' Cargo.toml
 
       - name: Format + clippy
         run: |
